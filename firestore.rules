@@ -1,0 +1,491 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ================= GLOBAL PRIMITIVES =================
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId && (
+        request.auth.token.email_verified == true ||
+        request.auth.token.firebase.sign_in_provider == 'password'
+      );
+    }
+
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptId(data, key) {
+      return !(key in data) || data[key] == null || isValidId(data[key]);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] == null || data[key] is bool;
+    }
+
+    function isOptNum(data, key, minV, maxV) {
+      return !(key in data) || data[key] == null || (data[key] is number && data[key] >= minV && data[key] <= maxV);
+    }
+
+    function isOptList(data, key, maxItems) {
+      return !(key in data) || data[key] == null || (data[key] is list && data[key].size() <= maxItems);
+    }
+
+    function isOptMap(data, key) {
+      return !(key in data) || data[key] == null || data[key] is map;
+    }
+
+    function hasBaseFields(data, userId, docId) {
+      return isValidId(docId)
+        && data.id == docId
+        && data.user_id == userId
+        && data.created_at is string && data.created_at.size() >= 1 && data.created_at.size() <= 40
+        && data.updated_at is string && data.updated_at.size() >= 1 && data.updated_at.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function hasImmutableBase() {
+      return incoming().id == existing().id
+        && incoming().user_id == existing().user_id
+        && incoming().created_at == existing().created_at
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+    }
+
+    // ================= VALIDATORS =================
+    function isValidUserAccount(data, userId) {
+      return isValidId(userId)
+        && data.keys().hasAll(['uid', 'email', 'verified', 'provider', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'verified', 'provider', 'verifiedAt', 'profileCompleted', 'hasPassword', 'createdAt', 'updatedAt'])
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 320
+        && isOptStr(data, 'displayName', 120)
+        && data.verified is bool
+        && data.provider is string && data.provider in ['password', 'google.com']
+        && isOptStr(data, 'verifiedAt', 40)
+        && isOptBool(data, 'profileCompleted')
+        && isOptBool(data, 'hasPassword')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProfile(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'name', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'name', 'university', 'degree', 'semester', 'learning_style', 'avatar_url', 'demo', 'verified', 'verified_at', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && isOptStr(data, 'university', 160)
+        && isOptStr(data, 'degree', 120)
+        && isOptNum(data, 'semester', 1, 20)
+        && (!('learning_style' in data) || data.learning_style == null || (data.learning_style is string && data.learning_style in ['Visual', 'Auditory', 'Reading', 'Kinesthetic']))
+        && isOptStr(data, 'avatar_url', 65536)
+        && isOptBool(data, 'demo')
+        && isOptBool(data, 'verified')
+        && isOptStr(data, 'verified_at', 40);
+    }
+
+    function isValidUserSettings(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'theme', 'sound', 'volume', 'level', 'tts_rate', 'tts_pitch', 'reduced_motion', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'theme', 'sound', 'volume', 'level', 'tts_rate', 'tts_pitch', 'reduced_motion', 'demo_banner_hidden', 'cloud', 'ai_config', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.theme is string && data.theme in ['dark', 'light', 'system']
+        && data.sound is bool
+        && data.volume is number && data.volume >= 0 && data.volume <= 1
+        && data.level is number && data.level >= 0 && data.level <= 2
+        && data.tts_rate is number && data.tts_rate >= 0.5 && data.tts_rate <= 2.5
+        && data.tts_pitch is number && data.tts_pitch >= 0.5 && data.tts_pitch <= 2.5
+        && data.reduced_motion is bool
+        && isOptBool(data, 'demo_banner_hidden')
+        && isOptMap(data, 'cloud')
+        && isOptMap(data, 'ai_config');
+    }
+
+    function isValidSubject(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'name', 'color', 'icon', 'position', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'name', 'color', 'icon', 'position', 'lib', 'topics', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 160
+        && data.color is string && data.color.size() >= 1 && data.color.size() <= 32
+        && data.icon is string && data.icon.size() >= 1 && data.icon.size() <= 32
+        && data.position is number && data.position >= 0 && data.position <= 10000
+        && isOptStr(data, 'lib', 64)
+        && isOptList(data, 'topics', 100)
+        && (!('topics' in data) || data.topics == null || data.topics.size() == 0 || data.topics[0] is map);
+    }
+
+    function isValidDeadline(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'title', 'due_at', 'priority', 'status', 'position', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'title', 'subject_id', 'due_at', 'priority', 'status', 'position', 'notes', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && isOptId(data, 'subject_id')
+        && data.due_at is string && data.due_at.size() >= 1 && data.due_at.size() <= 40
+        && data.priority is string && data.priority in ['low', 'medium', 'high']
+        && data.status is string && data.status in ['todo', 'doing', 'done']
+        && data.position is number && data.position >= 0 && data.position <= 10000
+        && isOptStr(data, 'notes', 2000);
+    }
+
+    function isValidDocument(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'name', 'kind', 'size_bytes', 'page_count', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'name', 'kind', 'size_bytes', 'page_count', 'storage_path', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 240
+        && data.kind is string && data.kind.size() >= 1 && data.kind.size() <= 24
+        && data.size_bytes is number && data.size_bytes >= 0 && data.size_bytes <= 20000000
+        && data.page_count is number && data.page_count >= 0 && data.page_count <= 2000
+        && isOptStr(data, 'storage_path', 512);
+    }
+
+    function isValidDocumentChunk(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'document_id', 'page', 'ord', 'content', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'document_id', 'page', 'ord', 'content', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && isValidId(data.document_id)
+        && data.page is number && data.page >= 0 && data.page <= 2000
+        && data.ord is number && data.ord >= 0 && data.ord <= 10000
+        && data.content is string && data.content.size() <= 5000;
+    }
+
+    function isValidQuiz(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'topic_id', 'topic_name', 'level', 'source', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'subject_id', 'topic_id', 'topic_name', 'level', 'source', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && isOptId(data, 'subject_id')
+        && data.topic_id is string && data.topic_id.size() >= 1 && data.topic_id.size() <= 128
+        && data.topic_name is string && data.topic_name.size() >= 1 && data.topic_name.size() <= 200
+        && data.level is number && data.level >= 0 && data.level <= 2
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 32;
+    }
+
+    function isValidQuizQuestion(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'quiz_id', 'ord', 'type', 'question', 'answer', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'quiz_id', 'ord', 'type', 'question', 'options', 'answer', 'explanation', 'concept', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && isValidId(data.quiz_id)
+        && data.ord is number && data.ord >= 0 && data.ord <= 200
+        && data.type is string && data.type in ['mcq', 'tf', 'sa']
+        && data.question is string && data.question.size() >= 1 && data.question.size() <= 2000
+        && isOptList(data, 'options', 10)
+        && (!('options' in data) || data.options == null || data.options.size() == 0 || data.options[0] is string)
+        && data.answer is string && data.answer.size() <= 1000
+        && isOptStr(data, 'explanation', 2000)
+        && isOptStr(data, 'concept', 200);
+    }
+
+    function isValidQuizAttempt(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'quiz_id', 'topic_id', 'topic_name', 'score', 'correct_count', 'total', 'duration_s', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'quiz_id', 'topic_id', 'topic_name', 'subject_id', 'score', 'correct_count', 'total', 'duration_s', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && isValidId(data.quiz_id)
+        && data.topic_id is string && data.topic_id.size() >= 1 && data.topic_id.size() <= 128
+        && data.topic_name is string && data.topic_name.size() >= 1 && data.topic_name.size() <= 200
+        && isOptId(data, 'subject_id')
+        && data.score is number && data.score >= 0 && data.score <= 100
+        && data.correct_count is number && data.correct_count >= 0 && data.correct_count <= 200
+        && data.total is number && data.total >= 1 && data.total <= 200
+        && data.duration_s is number && data.duration_s >= 0 && data.duration_s <= 86400;
+    }
+
+    function isValidQuizAnswer(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'attempt_id', 'question_id', 'answer', 'correct', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'attempt_id', 'question_id', 'answer', 'correct', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && isValidId(data.attempt_id)
+        && isValidId(data.question_id)
+        && data.answer is string && data.answer.size() <= 2000
+        && data.correct is bool;
+    }
+
+    function isValidLearningProgress(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'topic_id', 'topic_name', 'score', 'band', 'attempts', 'trend', 'last_attempt_at', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'topic_id', 'topic_name', 'subject_id', 'score', 'band', 'attempts', 'trend', 'last_attempt_at', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.topic_id is string && data.topic_id.size() >= 1 && data.topic_id.size() <= 128
+        && data.topic_name is string && data.topic_name.size() >= 1 && data.topic_name.size() <= 200
+        && isOptId(data, 'subject_id')
+        && data.score is number && data.score >= 0 && data.score <= 100
+        && data.band is string && data.band in ['Strong', 'Moderate', 'Weak']
+        && data.attempts is number && data.attempts >= 0 && data.attempts <= 100000
+        && data.trend is list && data.trend.size() <= 20
+        && (data.trend.size() == 0 || data.trend[0] is number)
+        && data.last_attempt_at is string && data.last_attempt_at.size() >= 1 && data.last_attempt_at.size() <= 40;
+    }
+
+    function isValidMindMap(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'name', 'nodes', 'settings', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'name', 'topic_id', 'nodes', 'settings', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 200
+        && isOptStr(data, 'topic_id', 128)
+        && data.nodes is list && data.nodes.size() <= 200
+        && (data.nodes.size() == 0 || data.nodes[0] is map)
+        && data.settings is map;
+    }
+
+    function isValidChatConversation(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'title', 'level', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'title', 'level', 'document_id', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.level is number && data.level >= 0 && data.level <= 2
+        && isOptId(data, 'document_id');
+    }
+
+    function isValidChatMessage(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'conversation_id', 'role', 'content', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'conversation_id', 'role', 'content', 'source', 'citations', 'follow_ups', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && isValidId(data.conversation_id)
+        && data.role is string && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() <= 16000
+        && isOptStr(data, 'source', 32)
+        && isOptList(data, 'citations', 20)
+        && (!('citations' in data) || data.citations == null || data.citations.size() == 0 || data.citations[0] is map)
+        && isOptList(data, 'follow_ups', 10)
+        && (!('follow_ups' in data) || data.follow_ups == null || data.follow_ups.size() == 0 || data.follow_ups[0] is string);
+    }
+
+    function isValidStudyActivity(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'type', 'title', 'minutes', 'day', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'type', 'title', 'minutes', 'day', 'meta', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.type is string && data.type.size() >= 1 && data.type.size() <= 32
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.minutes is number && data.minutes >= 0 && data.minutes <= 1440
+        && data.day is string && data.day.size() >= 8 && data.day.size() <= 16
+        && isOptMap(data, 'meta');
+    }
+
+    function isValidMistake(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'source', 'question', 'given_answer', 'correct_answer', 'resolved', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'source', 'topic_id', 'topic_name', 'subject_id', 'question', 'given_answer', 'correct_answer', 'concept', 'resolved', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.source is string && data.source.size() >= 1 && data.source.size() <= 32
+        && isOptStr(data, 'topic_id', 128)
+        && isOptStr(data, 'topic_name', 200)
+        && isOptId(data, 'subject_id')
+        && data.question is string && data.question.size() >= 1 && data.question.size() <= 2000
+        && data.given_answer is string && data.given_answer.size() <= 1000
+        && data.correct_answer is string && data.correct_answer.size() <= 1000
+        && isOptStr(data, 'concept', 200)
+        && data.resolved is bool;
+    }
+
+    function isValidSavedView(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && data.keys().hasAll(['id', 'user_id', 'page', 'name', 'config', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'page', 'name', 'config', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.page is string && data.page in ['subjects', 'deadlines']
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.config is map;
+    }
+
+    // ================= COLLECTION RULES =================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId) && isOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId) && isOwner(userId)
+        && isValidUserAccount(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().provider == existing().provider
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (!existing().verified || incoming().verified == true)
+        && (!('profileCompleted' in existing()) || !existing().profileCompleted || incoming().profileCompleted == true)
+        && (!('hasPassword' in existing()) || !existing().hasPassword || incoming().hasPassword == true)
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'verifiedAt', 'displayName', 'profileCompleted', 'hasPassword', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'profileCompleted', 'hasPassword', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'verifiedAt', 'displayName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+        );
+      allow delete: if isValidId(userId) && isOwner(userId);
+
+      match /profiles/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidProfile(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidProfile(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'university', 'degree', 'semester', 'learning_style', 'avatar_url', 'verified', 'verified_at', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /user_settings/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidUserSettings(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidUserSettings(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'sound', 'volume', 'level', 'tts_rate', 'tts_pitch', 'reduced_motion', 'demo_banner_hidden', 'cloud', 'ai_config', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /subjects/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidSubject(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidSubject(incoming(), userId, docId) && hasImmutableBase()
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'color', 'icon', 'topics', 'updated_at', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['position', 'updated_at', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /deadlines/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidDeadline(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidDeadline(incoming(), userId, docId) && hasImmutableBase()
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'subject_id', 'due_at', 'priority', 'status', 'notes', 'updated_at', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updated_at', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['position', 'updated_at', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /documents/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidDocument(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidDocument(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storage_path', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /document_chunks/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidDocumentChunk(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /quizzes/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidQuiz(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /quiz_questions/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidQuizQuestion(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /quiz_attempts/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidQuizAttempt(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /quiz_answers/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidQuizAnswer(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /learning_progress/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidLearningProgress(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidLearningProgress(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['score', 'band', 'attempts', 'trend', 'last_attempt_at', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /mind_maps/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidMindMap(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidMindMap(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nodes', 'settings', 'topic_id', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /chat_conversations/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidChatConversation(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidChatConversation(incoming(), userId, docId) && hasImmutableBase()
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'level', 'updated_at', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['document_id', 'updated_at', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['level', 'updated_at', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['updated_at', 'updatedAt'])
+          );
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /chat_messages/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidChatMessage(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /study_activity/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidStudyActivity(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /mistakes/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidMistake(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidMistake(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /saved_views/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidSavedView(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidSavedView(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'config', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+    }
+  }
+}

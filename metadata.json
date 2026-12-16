@@ -1,0 +1,10 @@
+{
+  "name": "LearnYourself",
+  "description": "Your Intelligent Academic Workspace — organize deadlines, understand hard topics, take quizzes, find your mistakes, and track mastery.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

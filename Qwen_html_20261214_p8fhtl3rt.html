@@ -919,152 +919,613 @@ const TTS=(()=>{
   };
 })();
 
-/* ================= STORE (local vault engine + Supabase cloud engine) ================= */
+/* ================= FIREBASE SDK & ERROR HANDLER ================= */
+const OperationType={CREATE:'create',UPDATE:'update',DELETE:'delete',LIST:'list',GET:'get',WRITE:'write'};
+const FB=(()=>{
+  let readyPromise=null,app=null,auth=null,db=null,googleProvider=null,cfg=null,mods=null;
+  function handleFirestoreError(error,operationType,path){
+    const u=auth&&auth.currentUser;
+    const errInfo={
+      error:error instanceof Error?error.message:String(error),
+      authInfo:{
+        userId:u?.uid||null,
+        email:u?.email||null,
+        emailVerified:u?.emailVerified??null,
+        isAnonymous:u?.isAnonymous??null,
+        tenantId:u?.tenantId||null,
+        providerInfo:(u?.providerData||[]).map(p=>({providerId:p.providerId,email:p.email}))
+      },
+      operationType,
+      path
+    };
+    console.error('Firestore Error: ',JSON.stringify(errInfo));
+    throw new Error(JSON.stringify(errInfo));
+  }
+  async function init(){
+    if(readyPromise)return readyPromise;
+    readyPromise=(async()=>{
+      const [appMod,authMod,fsMod,cfgRes]=await Promise.all([
+        import('https://www.gstatic.com/firebasejs/11.4.0/firebase-app.js'),
+        import('https://www.gstatic.com/firebasejs/11.4.0/firebase-auth.js'),
+        import('https://www.gstatic.com/firebasejs/11.4.0/firebase-firestore.js'),
+        fetch('./firebase-applet-config.json')
+      ]);
+      cfg=await cfgRes.json();
+      app=appMod.getApps().length?appMod.getApp():appMod.initializeApp(cfg);
+      auth=authMod.getAuth(app);
+      db=fsMod.getFirestore(app,cfg.firestoreDatabaseId);
+      googleProvider=new authMod.GoogleAuthProvider();
+      mods={appMod,authMod,fsMod};
+      // Validate connection to Firestore on boot
+      try{
+        await fsMod.getDocFromServer(fsMod.doc(db,'test','connection'));
+      }catch(error){
+        if(error instanceof Error&&error.message.includes('the client is offline')){
+          console.error('Please check your Firebase configuration.');
+        }
+      }
+      return{app,auth,db,googleProvider,cfg,mods};
+    })();
+    return readyPromise;
+  }
+  return{
+    init,
+    get auth(){return auth;},
+    get db(){return db;},
+    get cfg(){return cfg;},
+    get mods(){return mods;},
+    get googleProvider(){return googleProvider;},
+    handleFirestoreError
+  };
+})();
+
+/* ================= STORE (local vault engine + Firebase Firestore Realtime sync) ================= */
 const TABLES=['profiles','user_settings','subjects','deadlines','documents','document_chunks','quizzes','quiz_questions','quiz_attempts','quiz_answers','learning_progress','mind_maps','chat_conversations','chat_messages','study_activity','mistakes','saved_views'];
-const DEFAULT_SETTINGS={theme:'dark',sound:true,volume:0.7,level:1,tts_rate:1,tts_pitch:1,reduced_motion:false,demo_banner_hidden:false,cloud:null};
+const DEFAULT_AI_CONFIG={activeId:'gemini-default',providers:[{id:'gemini-default',name:'Google Gemini (Default)',type:'gemini',baseUrl:'https://generativelanguage.googleapis.com',model:'gemini-4-hydrogen',apiKey:''}]};
+const DEFAULT_SETTINGS={theme:'dark',sound:true,volume:0.7,level:1,tts_rate:1,tts_pitch:1,reduced_motion:false,demo_banner_hidden:false,cloud:null,ai_config:DEFAULT_AI_CONFIG};
+function buildSignupAiConfig(data){
+  const key=String(data?.apiKey||'').trim();
+  const useCustom=!!data?.useCustomApi&&!!String(data?.providerUrl||'').trim();
+  if(useCustom){
+    const cid='custom-'+uuid().slice(0,8);
+    return{
+      activeId:cid,
+      providers:[
+        {id:'gemini-default',name:'Google Gemini (Default)',type:'gemini',baseUrl:'https://generativelanguage.googleapis.com',model:'gemini-4-hydrogen',apiKey:''},
+        {id:cid,name:String(data.providerName||'Custom Provider').trim(),type:data.providerType||'openai-compatible',baseUrl:String(data.providerUrl).trim(),model:String(data.providerModel||'gpt-4o-mini').trim(),apiKey:key}
+      ]
+    };
+  }
+  return{
+    activeId:'gemini-default',
+    providers:[{id:'gemini-default',name:'Google Gemini (Default)',type:'gemini',baseUrl:'https://generativelanguage.googleapis.com',model:String(data?.providerModel||'gemini-4-hydrogen').trim(),apiKey:key}]
+  };
+}
+const TABLE_ALLOWED_KEYS={
+  profiles:['id','user_id','name','university','degree','semester','learning_style','avatar_url','demo','verified','verified_at','created_at','updated_at'],
+  user_settings:['id','user_id','theme','sound','volume','level','tts_rate','tts_pitch','reduced_motion','demo_banner_hidden','cloud','ai_config','created_at','updated_at'],
+  subjects:['id','user_id','name','color','icon','position','lib','topics','created_at','updated_at'],
+  deadlines:['id','user_id','title','subject_id','due_at','priority','status','position','notes','created_at','updated_at'],
+  documents:['id','user_id','name','kind','size_bytes','page_count','storage_path','created_at','updated_at'],
+  document_chunks:['id','user_id','document_id','page','ord','content','created_at','updated_at'],
+  quizzes:['id','user_id','subject_id','topic_id','topic_name','level','source','created_at','updated_at'],
+  quiz_questions:['id','user_id','quiz_id','ord','type','question','options','answer','explanation','concept','created_at','updated_at'],
+  quiz_attempts:['id','user_id','quiz_id','topic_id','topic_name','subject_id','score','correct_count','total','duration_s','created_at','updated_at'],
+  quiz_answers:['id','user_id','attempt_id','question_id','answer','correct','created_at','updated_at'],
+  learning_progress:['id','user_id','topic_id','topic_name','subject_id','score','band','attempts','trend','last_attempt_at','created_at','updated_at'],
+  mind_maps:['id','user_id','name','topic_id','nodes','settings','created_at','updated_at'],
+  chat_conversations:['id','user_id','title','level','document_id','created_at','updated_at'],
+  chat_messages:['id','user_id','conversation_id','role','content','source','citations','follow_ups','created_at','updated_at'],
+  study_activity:['id','user_id','type','title','minutes','day','meta','created_at','updated_at'],
+  mistakes:['id','user_id','source','topic_id','topic_name','subject_id','question','given_answer','correct_answer','concept','resolved','created_at','updated_at'],
+  saved_views:['id','user_id','page','name','config','created_at','updated_at']
+};
 const store=(()=>{
-  let cache={},uid=null,engine='local',sb=null,cloudSession=null,ready=false;
+  let cache={},uid=null,engine='local',ready=false,unsubs=[],authUser=null,pendingVerify=null;
   const subs=new Map();let outbox=[];let online=navigator.onLine;let lastSync=null;
   const emit=(t)=>{(subs.get(t)||[]).forEach(fn=>fn());(subs.get('*')||[]).forEach(fn=>fn());};
   const rowKey=(t,id)=>t+':'+id;
-  const strip=(r)=>{const{_k,_t,_e,...rest}=r;return rest;};
+  const strip=(r)=>{const{_k,_t,_e,createdAt,updatedAt,...rest}=r;return rest;};
   const wrap=(t,r)=>({...r,_k:rowKey(t,r.id),_t:t,_e:engine});
-  async function persistPut(t,rows){ if(engine==='local'){await DB.putRows(rows.map(r=>wrap(t,r)));} else {await DB.putRows(rows.map(r=>({...wrap(t,r),_e:'cloud'})));} }
-  async function hydrate(u,e){uid=u;engine=e;cache={};
+  function sanitizeRow(t,row){
+    const allowed=TABLE_ALLOWED_KEYS[t]||Object.keys(row);
+    const out={};
+    allowed.forEach(k=>{if(row[k]!==undefined)out[k]=row[k];});
+    return out;
+  }
+  function sanitizePatch(t,patch){
+    const allowed=new Set(TABLE_ALLOWED_KEYS[t]||[]);
+    const out={};
+    Object.keys(patch).forEach(k=>{if(allowed.has(k)&&k!=='id'&&k!=='user_id'&&k!=='created_at'&&patch[k]!==undefined)out[k]=patch[k];});
+    return out;
+  }
+  async function persistPut(t,rows){
+    await DB.putRows(rows.map(r=>wrap(t,strip(r))));
+  }
+  async function hydrate(u,e){
+    uid=u;engine=e;cache={};
     const all=await Promise.all(TABLES.map(t=>DB.byTable(t)));
     TABLES.forEach((t,i)=>{cache[t]=all[i].filter(r=>r.user_id===u&&r._e===(e==='cloud'?'cloud':'local')).map(strip);});
     outbox=(await DB.kvGet('outbox-'+u))||[];
     emit('*');
   }
-  async function cloudCall(op){
-    if(!sb)throw new Error('Cloud not connected');
+  function stopListeners(){
+    unsubs.forEach(u=>{try{u();}catch(_){}});
+    unsubs=[];
+  }
+  async function fsWrite(op){
+    const{fsMod}=FB.mods;const db=FB.db;
+    if(!db||!uid)throw new Error('Firebase not connected');
     if(!online){outbox.push(op);await DB.kvSet('outbox-'+uid,outbox);emit('*');return;}
     try{
-      if(op.op==='insert'){const{error}=await sb.from(op.t).insert(op.row);if(error)throw error;}
-      if(op.op==='update'){const{error}=await sb.from(op.t).update(op.patch).eq('id',op.id);if(error)throw error;}
-      if(op.op==='delete'){const{error}=await sb.from(op.t).delete().eq('id',op.id);if(error)throw error;}
-      if(op.op==='upsert'){const{error}=await sb.from(op.t).upsert(op.row);if(error)throw error;}
-      lastSync=nowISO();
-    }catch(e){ if(!navigator.onLine||/fetch|network|Failed/i.test(e.message||'')){outbox.push(op);await DB.kvSet('outbox-'+uid,outbox);emit('*');} else throw e; }
+      if(op.op==='insert'||op.op==='upsert'){
+        const payload={...sanitizeRow(op.t,op.row),createdAt:fsMod.serverTimestamp(),updatedAt:fsMod.serverTimestamp()};
+        await fsMod.setDoc(fsMod.doc(db,'users',uid,op.t,op.row.id),payload);
+      }else if(op.op==='update'){
+        const payload={...sanitizePatch(op.t,op.patch),updated_at:op.updated_at||nowISO(),updatedAt:fsMod.serverTimestamp()};
+        await fsMod.updateDoc(fsMod.doc(db,'users',uid,op.t,op.id),payload);
+      }else if(op.op==='delete'){
+        await fsMod.deleteDoc(fsMod.doc(db,'users',uid,op.t,op.id));
+      }
+      lastSync=nowISO();emit('*');
+    }catch(e){
+      if(!navigator.onLine||/unavailable|network|offline|Failed to fetch/i.test(e.message||'')){
+        outbox.push(op);await DB.kvSet('outbox-'+uid,outbox);emit('*');
+      }else{
+        FB.handleFirestoreError(e,op.op==='delete'?OperationType.DELETE:op.op==='update'?OperationType.UPDATE:OperationType.WRITE,`users/${uid}/${op.t}/${op.id||op.row?.id}`);
+      }
+    }
   }
-  async function flush(){ if(engine!=='cloud'||!online||!sb)return;
+  async function fsBatchWrite(ops){
+    if(!ops.length)return;
+    const{fsMod}=FB.mods;const db=FB.db;
+    if(!online){outbox.push(...ops);await DB.kvSet('outbox-'+uid,outbox);emit('*');return;}
+    try{
+      for(let i=0;i<ops.length;i+=400){
+        const slice=ops.slice(i,i+400);
+        const batch=fsMod.writeBatch(db);
+        slice.forEach(op=>{
+          const ref=fsMod.doc(db,'users',uid,op.t,op.id||op.row.id);
+          if(op.op==='insert'||op.op==='upsert'){
+            batch.set(ref,{...sanitizeRow(op.t,op.row),createdAt:fsMod.serverTimestamp(),updatedAt:fsMod.serverTimestamp()});
+          }else if(op.op==='update'){
+            batch.update(ref,{...sanitizePatch(op.t,op.patch),updated_at:op.updated_at||nowISO(),updatedAt:fsMod.serverTimestamp()});
+          }else if(op.op==='delete'){
+            batch.delete(ref);
+          }
+        });
+        await batch.commit();
+      }
+      lastSync=nowISO();emit('*');
+    }catch(e){
+      if(!navigator.onLine||/unavailable|network|offline|Failed to fetch/i.test(e.message||'')){
+        outbox.push(...ops);await DB.kvSet('outbox-'+uid,outbox);emit('*');
+      }else{
+        FB.handleFirestoreError(e,OperationType.WRITE,`users/${uid}`);
+      }
+    }
+  }
+  async function flush(){
+    if(engine!=='cloud'||!online||!FB.db||!uid)return;
+    if(!outbox.length)return;
     const q=outbox.slice();outbox=[];await DB.kvSet('outbox-'+uid,outbox);
-    for(const op of q){try{await cloudCall(op);}catch(_){}}
+    await fsBatchWrite(q);
     emit('*');
   }
   window.addEventListener('online',()=>{online=true;emit('*');flush();});
   window.addEventListener('offline',()=>{online=false;emit('*');});
-  Bus.on(async(msg)=>{ if(!uid||!ready)return; if(engine==='local'){ const rows=await DB.byTable(msg.t); cache[msg.t]=rows.filter(r=>r.user_id===uid&&r._e==='local').map(strip); emit(msg.t);} });
-  async function cloudSubscribe(){ if(!sb)return;
-    sb.realtime.removeAllChannels();
-    const ch=sb.channel('ly-db');
-    TABLES.forEach(t=>{ ch.on('postgres_changes',{event:'*',schema:'public',table:t},async(payload)=>{
-      const row=payload.new&&payload.new.id?payload.new:payload.old;
-      if(!row)return; const owner=row.user_id||row.id;
-      if(owner!==uid&&t!=='profiles')return;
-      const{data}=await sb.from(t).select('*').eq(t==='profiles'?'id':'user_id',uid);
-      if(data){cache[t]=data;await persistPut(t,data);emit(t);lastSync=nowISO();}
-    });});
-    ch.subscribe();
+  Bus.on(async(msg)=>{if(!uid||!ready)return;if(engine==='local'){const rows=await DB.byTable(msg.t);cache[msg.t]=rows.filter(r=>r.user_id===uid&&r._e==='local').map(strip);emit(msg.t);}});
+
+  function subscribeFirestore(u){
+    stopListeners();
+    const{fsMod}=FB.mods;const db=FB.db;
+    TABLES.forEach(t=>{
+      const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.limit(500));
+      const unsub=fsMod.onSnapshot(q,(snap)=>{
+        const rows=snap.docs.map(d=>strip({id:d.id,...d.data()}));
+        cache[t]=rows;
+        persistPut(t,rows).catch(()=>{});
+        lastSync=nowISO();
+        emit(t);
+      },(err)=>{
+        FB.handleFirestoreError(err,OperationType.LIST,`users/${u}/${t}`);
+      });
+      unsubs.push(unsub);
+    });
   }
+
+  async function ensureUserDocs(user,extraProfile,extraMeta){
+    const{fsMod}=FB.mods;const db=FB.db;
+    const isPassword=user.providerData?.some(p=>p.providerId==='password');
+    const userRef=fsMod.doc(db,'users',user.uid);
+    let userSnap=null;
+    try{userSnap=await fsMod.getDoc(userRef);}catch(e){FB.handleFirestoreError(e,OperationType.GET,`users/${user.uid}`);}
+    if(!userSnap.exists()){
+      const accountDoc={
+        uid:user.uid,
+        email:(user.email||'').toLowerCase(),
+        displayName:extraProfile?.name||user.displayName||(user.email||'Student').split('@')[0],
+        verified:!isPassword||!!user.emailVerified,
+        provider:isPassword?'password':'google.com',
+        profileCompleted:extraMeta?.profileCompleted!==undefined?!!extraMeta.profileCompleted:!!isPassword,
+        hasPassword:extraMeta?.hasPassword!==undefined?!!extraMeta.hasPassword:!!isPassword,
+        createdAt:fsMod.serverTimestamp(),
+        updatedAt:fsMod.serverTimestamp()
+      };
+      if(accountDoc.verified)accountDoc.verifiedAt=nowISO();
+      try{await fsMod.setDoc(userRef,accountDoc);}catch(e){FB.handleFirestoreError(e,OperationType.CREATE,`users/${user.uid}`);}
+    }
+    const profRef=fsMod.doc(db,'users',user.uid,'profiles',user.uid);
+    let profSnap=null;
+    try{profSnap=await fsMod.getDoc(profRef);}catch(e){FB.handleFirestoreError(e,OperationType.GET,`users/${user.uid}/profiles/${user.uid}`);}
+    if(!profSnap.exists()){
+      const profRow={
+        id:user.uid,
+        user_id:user.uid,
+        name:extraProfile?.name||user.displayName||(user.email||'Student').split('@')[0],
+        university:extraProfile?.university||'',
+        degree:extraProfile?.degree||'BS Computer Science',
+        semester:extraProfile?.semester||1,
+        learning_style:extraProfile?.learning_style||'Visual',
+        avatar_url:user.photoURL||null,
+        demo:false,
+        verified:!isPassword||!!user.emailVerified,
+        verified_at:(!isPassword||!!user.emailVerified)?nowISO():null,
+        created_at:nowISO(),
+        updated_at:nowISO(),
+        createdAt:fsMod.serverTimestamp(),
+        updatedAt:fsMod.serverTimestamp()
+      };
+      try{await fsMod.setDoc(profRef,profRow);}catch(e){FB.handleFirestoreError(e,OperationType.CREATE,`users/${user.uid}/profiles/${user.uid}`);}
+    }
+    const setRef=fsMod.doc(db,'users',user.uid,'user_settings',user.uid);
+    let setSnap=null;
+    try{setSnap=await fsMod.getDoc(setRef);}catch(e){FB.handleFirestoreError(e,OperationType.GET,`users/${user.uid}/user_settings/${user.uid}`);}
+    if(!setSnap.exists()){
+      const{cloud,...baseSettings}=DEFAULT_SETTINGS;
+      const setRow={
+        id:user.uid,
+        user_id:user.uid,
+        ...baseSettings,
+        ai_config:extraMeta?.ai_config||DEFAULT_AI_CONFIG,
+        cloud:{provider:'firebase'},
+        created_at:nowISO(),
+        updated_at:nowISO(),
+        createdAt:fsMod.serverTimestamp(),
+        updatedAt:fsMod.serverTimestamp()
+      };
+      try{await fsMod.setDoc(setRef,setRow);}catch(e){FB.handleFirestoreError(e,OperationType.CREATE,`users/${user.uid}/user_settings/${user.uid}`);}
+    }
+    const freshSnap=await fsMod.getDoc(userRef);
+    return freshSnap.data();
+  }
+
+  async function initialFetchAll(u){
+    const{fsMod}=FB.mods;const db=FB.db;
+    const results=await Promise.all(TABLES.map(async t=>{
+      try{
+        const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.limit(500));
+        const snap=await fsMod.getDocs(q);
+        return snap.docs.map(d=>strip({id:d.id,...d.data()}));
+      }catch(e){
+        FB.handleFirestoreError(e,OperationType.LIST,`users/${u}/${t}`);
+      }
+    }));
+    TABLES.forEach((t,i)=>{cache[t]=results[i]||[];});
+    await Promise.all(TABLES.map(t=>persistPut(t,cache[t])));
+    lastSync=nowISO();
+    emit('*');
+  }
+
+  async function startFirebaseSession(user){
+    authUser=user;
+    await hydrate(user.uid,'cloud');
+    await initialFetchAll(user.uid);
+    subscribeFirestore(user.uid);
+    await flush();
+    await DB.kvSet('session',{uid:user.uid,email:user.email||'',engine:'cloud',provider:'firebase'});
+    emit('*');
+    return{uid:user.uid,email:user.email||''};
+  }
+
+  function friendlyAuthError(err){
+    const code=err?.code||'';
+    if(code==='auth/email-already-in-use')return 'An account with this email already exists. Try signing in.';
+    if(code==='auth/invalid-email')return 'Enter a valid email address.';
+    if(code==='auth/weak-password')return 'Password must be at least 8 characters.';
+    if(code==='auth/invalid-credential'||code==='auth/wrong-password'||code==='auth/user-not-found')return 'Incorrect email or password.';
+    if(code==='auth/operation-not-allowed')return 'Email/Password sign-in is not enabled yet in Firebase Console (Authentication → Sign-in method → Email/Password). You can also use Continue with Google right below.';
+    if(code==='auth/popup-closed-by-user')return 'Google sign-in popup was closed before completing.';
+    if(code==='auth/too-many-requests')return 'Too many attempts. Please wait a moment and try again.';
+    return err?.message||'Authentication failed.';
+  }
+
   return{
     get ready(){return ready;},get uid(){return uid;},get engine(){return engine;},get online(){return online;},
-    get outboxCount(){return outbox.length;},get lastSync(){return lastSync;},get sb(){return sb;},get cloudSession(){return cloudSession;},
+    get outboxCount(){return outbox.length;},get lastSync(){return lastSync;},get authUser(){return authUser;},
+    get pendingVerify(){return pendingVerify;},setPendingVerify(v){pendingVerify=v;},
+    get sb(){return null;},get cloudSession(){return null;},
     sub:(t,fn)=>{if(!subs.has(t))subs.set(t,new Set());subs.get(t).add(fn);return()=>subs.get(t).delete(fn);},
     list:(t)=>(cache[t]||[]).slice(),
-    async init(){ await DB.open(); const sess=await DB.kvGet('session');
-      if(sess){ if(sess.engine==='cloud'&&sess.cloud){ try{ await this.connectCloud(sess.cloud.url,sess.cloud.key,sess.cloud.api,true); }catch(_){ await hydrate(sess.uid,'local'); } }
-        else await hydrate(sess.uid,'local'); }
-      ready=true;emit('*');return sess;},
-    async registerLocal(data){ const email=data.email.toLowerCase().trim();
-      const existing=await DB.userGet(email); if(existing)throw new Error('An account with this email already exists on this device.');
-      const id=uuid(),salt=uuid();const hash=await hashPw(data.password,salt);
-      await DB.userPut({email,id,salt,hash,created_at:nowISO()});
-      await hydrate(id,'local');
-      const profile={id,user_id:id,name:data.name,university:data.university,degree:data.degree,semester:data.semester,learning_style:data.learning_style,avatar_url:null,demo:false,created_at:nowISO(),updated_at:nowISO()};
-      const settings={id,user_id:id,...DEFAULT_SETTINGS,created_at:nowISO(),updated_at:nowISO()};
-      cache.profiles=[profile];cache.user_settings=[settings];
-      await DB.putRows([wrap('profiles',profile),wrap('user_settings',settings)]);
-      await DB.kvSet('session',{uid:id,email,engine:'local'});emit('*');return{uid:id,email};},
-    async loginLocal(email,password){ email=email.toLowerCase().trim();
-      const u=await DB.userGet(email); if(!u)throw new Error('No account found for this email on this device.');
-      const hash=await hashPw(password,u.salt); if(hash!==u.hash)throw new Error('Incorrect password. Try again or reset it.');
-      await hydrate(u.id,'local');await DB.kvSet('session',{uid:u.id,email,engine:'local'});emit('*');return{uid:u.id,email};},
-    async requestReset(email){ email=email.toLowerCase().trim();const u=await DB.userGet(email);
-      if(!u)throw new Error('No account found for this email on this device.');
-      const code=String(Math.floor(100000+Math.random()*900000));u.reset={code,exp:Date.now()+15*60000};await DB.userPut(u);return code;},
-    async resetPassword(email,code,password){ email=email.toLowerCase().trim();const u=await DB.userGet(email);
-      if(!u||!u.reset||u.reset.code!==code.trim()||u.reset.exp<Date.now())throw new Error('Invalid or expired reset code.');
-      u.salt=uuid();u.hash=await hashPw(password,u.salt);delete u.reset;await DB.userPut(u);},
-    async signOut(){ try{if(sb){await sb.auth.signOut();sb.realtime.removeAllChannels();}}catch(_){}
-      cache={};uid=null;engine='local';sb=null;cloudSession=null;outbox=[];await DB.kvDel('session');emit('*');},
-    insert(t,data,{silent}={}){ const row={id:data.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...data};
+    async init(){
+      await DB.open();
+      await FB.init();
+      const{authMod,fsMod}=FB.mods;
+      const fbUser=await new Promise(resolve=>{
+        const unsub=authMod.onAuthStateChanged(FB.auth,u=>{unsub();resolve(u);});
+      });
+      if(fbUser){
+        authUser=fbUser;
+        const userDoc=await ensureUserDocs(fbUser);
+        const isPassword=fbUser.providerData?.some(p=>p.providerId==='password');
+        if(!isPassword&&userDoc?.profileCompleted===false){
+          ready=true;emit('*');
+          return{uid:fbUser.uid,email:fbUser.email||'',requiresGoogleOnboarding:true,googlePrefill:{name:fbUser.displayName||'',email:fbUser.email||''}};
+        }
+        if(isPassword&&fbUser.emailVerified&&!userDoc?.verified){
+          const verifiedAt=nowISO();
+          try{
+            await fsMod.updateDoc(fsMod.doc(FB.db,'users',fbUser.uid),{verified:true,verifiedAt,updatedAt:fsMod.serverTimestamp()});
+            await fsMod.updateDoc(fsMod.doc(FB.db,'users',fbUser.uid,'profiles',fbUser.uid),{verified:true,verified_at:verifiedAt,updated_at:verifiedAt,updatedAt:fsMod.serverTimestamp()});
+          }catch(_){}
+        }
+        if(isPassword&&!userDoc?.verified&&!fbUser.emailVerified){
+          pendingVerify={uid:fbUser.uid,email:fbUser.email||'',sentAt:0};
+          ready=true;emit('*');
+          return{uid:fbUser.uid,email:fbUser.email||'',requiresVerification:true,verifyInfo:pendingVerify};
+        }
+        const sess=await startFirebaseSession(fbUser);
+        ready=true;emit('*');
+        return sess;
+      }
+      const sess=await DB.kvGet('session');
+      if(sess&&sess.engine==='local'){
+        await hydrate(sess.uid,'local');
+        ready=true;emit('*');
+        return sess;
+      }
+      ready=true;emit('*');return null;
+    },
+    async sendFirebaseVerification(userOverride){
+      await FB.init();
+      const u=userOverride||FB.auth?.currentUser;
+      if(!u)throw new Error('Sign in first to verify your email.');
+      try{
+        await FB.mods.authMod.sendEmailVerification(u);
+      }catch(e){throw new Error(friendlyAuthError(e));}
+      pendingVerify={uid:u.uid,email:u.email||'',sentAt:Date.now()};
+      return pendingVerify;
+    },
+    async checkVerificationStatus(){
+      await FB.init();
+      const u=FB.auth?.currentUser;
+      if(!u)throw new Error('Session expired. Please sign in again.');
+      await u.reload();
+      const fresh=FB.auth.currentUser||u;
+      if(!fresh.emailVerified){
+        return{verified:false,email:fresh.email||''};
+      }
+      await fresh.getIdToken(true);
+      const{fsMod}=FB.mods;const db=FB.db;
+      const verifiedAt=nowISO();
+      try{
+        await fsMod.updateDoc(fsMod.doc(db,'users',fresh.uid),{verified:true,verifiedAt,updatedAt:fsMod.serverTimestamp()});
+        await fsMod.updateDoc(fsMod.doc(db,'users',fresh.uid,'profiles',fresh.uid),{verified:true,verified_at:verifiedAt,updated_at:verifiedAt,updatedAt:fsMod.serverTimestamp()});
+      }catch(e){FB.handleFirestoreError(e,OperationType.UPDATE,`users/${fresh.uid}`);}
+      pendingVerify=null;
+      return await startFirebaseSession(fresh);
+    },
+    async registerFirebase(data){
+      await FB.init();
+      const{authMod}=FB.mods;
+      const email=data.email.toLowerCase().trim();
+      let cred;
+      try{
+        cred=await authMod.createUserWithEmailAndPassword(FB.auth,email,data.password);
+        await authMod.updateProfile(cred.user,{displayName:data.name.trim()});
+      }catch(e){throw new Error(friendlyAuthError(e));}
+      authUser=cred.user;
+      await ensureUserDocs(
+        cred.user,
+        {name:data.name.trim(),university:data.university.trim(),degree:data.degree,semester:data.semester,learning_style:data.learning_style},
+        {profileCompleted:true,hasPassword:true,ai_config:buildSignupAiConfig(data)}
+      );
+      try{
+        await authMod.sendEmailVerification(cred.user);
+      }catch(e){throw new Error(friendlyAuthError(e));}
+      pendingVerify={uid:cred.user.uid,email,sentAt:Date.now()};
+      return{uid:cred.user.uid,email,requiresVerification:true,verifyInfo:pendingVerify};
+    },
+    async loginFirebase(email,password){
+      await FB.init();
+      const{authMod,fsMod}=FB.mods;
+      let cred;
+      try{
+        cred=await authMod.signInWithEmailAndPassword(FB.auth,email.toLowerCase().trim(),password);
+      }catch(e){throw new Error(friendlyAuthError(e));}
+      authUser=cred.user;
+      const userDoc=await ensureUserDocs(cred.user);
+      const isPassword=cred.user.providerData?.some(p=>p.providerId==='password');
+      if(isPassword&&cred.user.emailVerified&&!userDoc?.verified){
+        const verifiedAt=nowISO();
+        try{
+          await fsMod.updateDoc(fsMod.doc(FB.db,'users',cred.user.uid),{verified:true,verifiedAt,updatedAt:fsMod.serverTimestamp()});
+          await fsMod.updateDoc(fsMod.doc(FB.db,'users',cred.user.uid,'profiles',cred.user.uid),{verified:true,verified_at:verifiedAt,updated_at:verifiedAt,updatedAt:fsMod.serverTimestamp()});
+        }catch(_){}
+      }
+      if(isPassword&&!userDoc?.verified&&!cred.user.emailVerified){
+        pendingVerify={uid:cred.user.uid,email:cred.user.email||'',sentAt:0};
+        return{uid:cred.user.uid,email:cred.user.email||'',requiresVerification:true,verifyInfo:pendingVerify};
+      }
+      return await startFirebaseSession(cred.user);
+    },
+    async loginWithGoogle(){
+      await FB.init();
+      const{authMod}=FB.mods;
+      let cred;
+      try{
+        cred=await authMod.signInWithPopup(FB.auth,FB.googleProvider);
+      }catch(e){throw new Error(friendlyAuthError(e));}
+      authUser=cred.user;
+      const userDoc=await ensureUserDocs(cred.user);
+      if(userDoc?.profileCompleted===false){
+        return{uid:cred.user.uid,email:cred.user.email||'',requiresGoogleOnboarding:true,googlePrefill:{name:cred.user.displayName||'',email:cred.user.email||''}};
+      }
+      return await startFirebaseSession(cred.user);
+    },
+    async completeGoogleOnboarding(form){
+      await FB.init();
+      const{authMod,fsMod}=FB.mods;
+      const u=FB.auth?.currentUser;
+      if(!u)throw new Error('Google session expired. Please sign in again.');
+      const name=String(form.name||'').trim();
+      if(!name)throw new Error('Please enter your name.');
+      if(form.setPassword!==false){
+        if(!form.password||form.password.length<8)throw new Error('Password must be at least 8 characters.');
+        if(form.password!==form.confirm)throw new Error('Passwords do not match.');
+        const alreadyPwd=u.providerData?.some(p=>p.providerId==='password');
+        try{
+          if(!alreadyPwd){
+            const emailCred=authMod.EmailAuthProvider.credential(u.email,form.password);
+            await authMod.linkWithCredential(u,emailCred);
+          }else{
+            await authMod.updatePassword(u,form.password);
+          }
+        }catch(e){
+          if(e?.code==='auth/operation-not-allowed'){
+            throw new Error('Email/Password login is not enabled yet in Firebase Console (Authentication → Sign-in method → Email/Password). Enable it to set a password, or use "Save with Google login only" below.');
+          }
+          if(e?.code==='auth/provider-already-linked'){
+            await authMod.updatePassword(u,form.password);
+          }else{
+            throw new Error(friendlyAuthError(e));
+          }
+        }
+      }
+      try{await authMod.updateProfile(u,{displayName:name});}catch(_){}
+      const db=FB.db;
+      const linkedPwd=u.providerData?.some(p=>p.providerId==='password')||false;
+      const aiCfg=buildSignupAiConfig(form);
+      try{
+        await fsMod.updateDoc(fsMod.doc(db,'users',u.uid),{
+          displayName:name,
+          profileCompleted:true,
+          hasPassword:linkedPwd,
+          updatedAt:fsMod.serverTimestamp()
+        });
+        await fsMod.updateDoc(fsMod.doc(db,'users',u.uid,'profiles',u.uid),{
+          name,
+          university:String(form.university||'').trim(),
+          degree:form.degree||'BS Computer Science',
+          semester:clamp(Number(form.semester)||1,1,12),
+          learning_style:form.learning_style||'Visual',
+          updated_at:nowISO(),
+          updatedAt:fsMod.serverTimestamp()
+        });
+        await fsMod.updateDoc(fsMod.doc(db,'users',u.uid,'user_settings',u.uid),{
+          ai_config:aiCfg,
+          updated_at:nowISO(),
+          updatedAt:fsMod.serverTimestamp()
+        });
+      }catch(e){FB.handleFirestoreError(e,OperationType.UPDATE,`users/${u.uid}`);}
+      return await startFirebaseSession(u);
+    },
+    async sendFirebaseReset(email){
+      await FB.init();
+      const{authMod}=FB.mods;
+      try{await authMod.sendPasswordResetEmail(FB.auth,email.toLowerCase().trim());}
+      catch(e){throw new Error(friendlyAuthError(e));}
+    },
+    async registerLocal(data){return this.registerFirebase(data);},
+    async loginLocal(email,password){return this.loginFirebase(email,password);},
+    async requestReset(email){await this.sendFirebaseReset(email);return null;},
+    async resetPassword(email,code,password){throw new Error('Use the link sent to your email to set a new password.');},
+    async signOut(){
+      stopListeners();
+      try{if(FB.auth&&FB.mods)await FB.mods.authMod.signOut(FB.auth);}catch(_){}
+      cache={};uid=null;engine='local';authUser=null;pendingVerify=null;outbox=[];lastSync=null;
+      await DB.kvDel('session');emit('*');
+    },
+    insert(t,data,{silent}={}){
+      const row=sanitizeRow(t,{id:data.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...data});
       cache[t]=[...(cache[t]||[]),row];emit(t);
-      (async()=>{try{ if(engine==='cloud'){await cloudCall({op:'insert',t,row});await persistPut(t,[row]);} else {await DB.putRows([wrap(t,row)]);Bus.post(t);} }
-        catch(e){cache[t]=cache[t].filter(r=>r.id!==row.id);emit(t);throw e;}})().catch(()=>{});
-      return row;},
-    insertMany(t,rows,{raw}={}){ const full=rows.map(r=>raw?r:{id:r.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...r});
+      (async()=>{
+        try{
+          if(engine==='cloud'){await fsWrite({op:'insert',t,row});await persistPut(t,[row]);}
+          else{await DB.putRows([wrap(t,row)]);Bus.post(t);}
+        }catch(e){cache[t]=cache[t].filter(r=>r.id!==row.id);emit(t);throw e;}
+      })().catch(()=>{});
+      return row;
+    },
+    insertMany(t,rows,{raw}={}){
+      const full=rows.map(r=>sanitizeRow(t,raw?r:{id:r.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...r}));
       cache[t]=[...(cache[t]||[]),...full];emit(t);
-      (async()=>{ if(engine==='cloud'){for(const r of full)await cloudCall({op:'insert',t,row:r});await persistPut(t,full);} else {await DB.putRows(full.map(r=>wrap(t,r)));Bus.post(t);} })().catch(()=>{});
-      return full;},
-    update(t,id,patch){ const prev=(cache[t]||[]).find(r=>r.id===id);if(!prev)return null;
-      const next={...prev,...patch,updated_at:nowISO()};
+      (async()=>{
+        if(engine==='cloud'){await fsBatchWrite(full.map(r=>({op:'insert',t,row:r})));await persistPut(t,full);}
+        else{await DB.putRows(full.map(r=>wrap(t,r)));Bus.post(t);}
+      })().catch(()=>{});
+      return full;
+    },
+    update(t,id,patch){
+      const prev=(cache[t]||[]).find(r=>r.id===id);if(!prev)return null;
+      const cleanPatch=sanitizePatch(t,patch);
+      const next={...prev,...cleanPatch,updated_at:nowISO()};
       cache[t]=cache[t].map(r=>r.id===id?next:r);emit(t);
-      (async()=>{try{ if(engine==='cloud'){await cloudCall({op:'update',t,id,patch:{...patch,updated_at:next.updated_at}});await persistPut(t,[next]);} else {await DB.putRows([wrap(t,next)]);Bus.post(t);} }
-        catch(e){cache[t]=cache[t].map(r=>r.id===id?prev:r);emit(t);throw e;}})().catch(()=>{});
-      return next;},
-    updateMany(t,patches){ patches.forEach(({id,patch})=>{const prev=(cache[t]||[]).find(r=>r.id===id);if(prev){cache[t]=cache[t].map(r=>r.id===id?{...prev,...patch,updated_at:nowISO()}:r);}});
-      emit(t);const rows=cache[t].filter(r=>patches.some(p=>p.id===r.id));
-      (async()=>{ if(engine==='cloud'){for(const p of patches)await cloudCall({op:'update',t,id:p.id,patch:p.patch});await persistPut(t,rows);} else {await DB.putRows(rows.map(r=>wrap(t,r)));Bus.post(t);} })().catch(()=>{});},
-    removeRows(t,ids){ const removed=(cache[t]||[]).filter(r=>ids.includes(r.id));
+      (async()=>{
+        try{
+          if(engine==='cloud'){await fsWrite({op:'update',t,id,patch:cleanPatch,updated_at:next.updated_at});await persistPut(t,[next]);}
+          else{await DB.putRows([wrap(t,next)]);Bus.post(t);}
+        }catch(e){cache[t]=cache[t].map(r=>r.id===id?prev:r);emit(t);throw e;}
+      })().catch(()=>{});
+      return next;
+    },
+    updateMany(t,patches){
+      const ts=nowISO();
+      patches.forEach(({id,patch})=>{
+        const prev=(cache[t]||[]).find(r=>r.id===id);
+        if(prev){cache[t]=cache[t].map(r=>r.id===id?{...prev,...sanitizePatch(t,patch),updated_at:ts}:r);}
+      });
+      emit(t);
+      const rows=cache[t].filter(r=>patches.some(p=>p.id===r.id));
+      (async()=>{
+        if(engine==='cloud'){await fsBatchWrite(patches.map(p=>({op:'update',t,id:p.id,patch:sanitizePatch(t,p.patch),updated_at:ts})));await persistPut(t,rows);}
+        else{await DB.putRows(rows.map(r=>wrap(t,r)));Bus.post(t);}
+      })().catch(()=>{});
+    },
+    removeRows(t,ids){
+      const removed=(cache[t]||[]).filter(r=>ids.includes(r.id));
       cache[t]=(cache[t]||[]).filter(r=>!ids.includes(r.id));emit(t);
-      (async()=>{ if(engine==='cloud'){for(const id of ids)await cloudCall({op:'delete',t,id});await DB.delKeys(ids.map(id=>rowKey(t,id)));}
-        else {await DB.delKeys(ids.map(id=>rowKey(t,id)));Bus.post(t);} })().catch(()=>{});
-      return removed;},
-    restore(groups){ // [{t, rows}]
-      groups.forEach(({t,rows})=>{cache[t]=[...(cache[t]||[]),...rows];emit(t);});
-      (async()=>{ if(engine==='cloud'){for(const{t,rows}of groups)for(const r of rows)await cloudCall({op:'upsert',t,row:r});await Promise.all(groups.map(g=>persistPut(g.t,g.rows)));}
-        else {await DB.putRows(groups.flatMap(({t,rows})=>rows.map(r=>wrap(t,r))));groups.forEach(g=>Bus.post(g.t));} })().catch(()=>{});},
-    async wipeWorkspace(){ const keep=['profiles','user_settings'];
-      for(const t of TABLES.filter(t=>!keep.includes(t))){const ids=(cache[t]||[]).map(r=>r.id);await DB.delKeys(ids.map(id=>rowKey(t,id)));cache[t]=[];emit(t);}
-      Bus.post('*');},
-    async connectCloud(cfg,url2,api2,silentRestore){ // cfg {url,key,api}
-      const mod=await import('https://esm.sh/@supabase/supabase-js@2.45.4');
-      const client=mod.createClient(cfg.url,cfg.key,{auth:{persistSession:true,autoRefreshToken:true}});
-      const{data}=await client.auth.getSession();
-      if(!data.session){ if(silentRestore)throw new Error('No cloud session'); this._pendingClient=client;this._pendingCfg=cfg;return{needAuth:true}; }
-      sb=client;cloudSession=data.session;
-      await hydrate(data.session.user.id,'cloud');
-      await this.cloudRefresh();
-      await DB.kvSet('session',{uid:data.session.user.id,email:data.session.user.email,engine:'cloud',cloud:cfg});
-      await cloudSubscribe();emit('*');return{ok:true};},
-    async cloudRefresh(){ if(!sb)return;
-      const results=await Promise.all(TABLES.map(t=>sb.from(t).select('*').eq(t==='profiles'?'id':'user_id',uid)));
-      TABLES.forEach((t,i)=>{if(!results[i].error){cache[t]=results[i].data||[];}});
-      await Promise.all(TABLES.map(t=>persistPut(t,cache[t])));lastSync=nowISO();emit('*');},
-    async cloudSignIn(email,password){ const client=this._pendingClient;if(!client)throw new Error('Connect a project first.');
-      const{data,error}=await client.auth.signInWithPassword({email,password});if(error)throw error;
-      sb=client;cloudSession=data.session;await hydrate(data.session.user.id,'cloud');await this.cloudRefresh();
-      await DB.kvSet('session',{uid:data.session.user.id,email,engine:'cloud',cloud:this._pendingCfg});await cloudSubscribe();emit('*');return data.session.user;},
-    async cloudSignUpAndPush(email,password){ const client=this._pendingClient;if(!client)throw new Error('Connect a project first.');
-      const localGroups=TABLES.map(t=>({t,rows:(cache[t]||[]).slice()}));const localUid=uid;
-      const{data,error}=await client.auth.signUp({email,password});if(error)throw error;
-      if(!data.session)return{confirmEmail:true};
-      sb=client;cloudSession=data.session;const newUid=data.session.user.id;
-      await hydrate(newUid,'cloud');
-      for(const{t,rows}of localGroups){ if(!rows.length)continue;
-        const mapped=rows.map(r=>({...r,user_id:newUid,...(t==='profiles'||t==='user_settings'?{id:newUid}:{})}));
-        const{error:e}=t==='profiles'||t==='user_settings'?await sb.from(t).upsert(mapped):await sb.from(t).insert(mapped);
-        if(e)throw e; cache[t]=mapped;await persistPut(t,mapped);}
-      await DB.kvSet('session',{uid:newUid,email,engine:'cloud',cloud:this._pendingCfg});await cloudSubscribe();emit('*');return{ok:true,uid:newUid,oldUid:localUid};},
-    async disconnectCloud(){ try{if(sb){await sb.auth.signOut();sb.realtime.removeAllChannels();}}catch(_){}
-      sb=null;cloudSession=null;const sess=await DB.kvGet('session');
-      const localUsers=await DB.allRows();const localProfile=localUsers.find(r=>r._t==='profiles'&&r._e==='local');
-      if(localProfile){await hydrate(localProfile.user_id,'local');const u=localProfile;await DB.kvSet('session',{uid:u.user_id,email:'',engine:'local'});}
-      else{await DB.kvDel('session');cache={};uid=null;engine='local';}
-      emit('*');},
-    async cloudResetEmail(email,redirectTo){ const client=this._pendingClient||sb;if(!client)throw new Error('Connect a project first.');
-      const{error}=await client.auth.resetPasswordForEmail(email,{redirectTo});if(error)throw error;},
+      (async()=>{
+        if(engine==='cloud'){await fsBatchWrite(ids.map(id=>({op:'delete',t,id})));await DB.delKeys(ids.map(id=>rowKey(t,id)));}
+        else{await DB.delKeys(ids.map(id=>rowKey(t,id)));Bus.post(t);}
+      })().catch(()=>{});
+      return removed;
+    },
+    restore(groups){
+      groups.forEach(({t,rows})=>{cache[t]=[...(cache[t]||[]),...rows.map(r=>sanitizeRow(t,r))];emit(t);});
+      (async()=>{
+        if(engine==='cloud'){
+          const ops=groups.flatMap(({t,rows})=>rows.map(r=>({op:'upsert',t,row:sanitizeRow(t,r)})));
+          await fsBatchWrite(ops);
+          await Promise.all(groups.map(g=>persistPut(g.t,g.rows)));
+        }else{
+          await DB.putRows(groups.flatMap(({t,rows})=>rows.map(r=>wrap(t,r))));
+          groups.forEach(g=>Bus.post(g.t));
+        }
+      })().catch(()=>{});
+    },
+    async wipeWorkspace(){
+      const keep=['profiles','user_settings'];
+      const ops=[];
+      for(const t of TABLES.filter(t=>!keep.includes(t))){
+        const ids=(cache[t]||[]).map(r=>r.id);
+        ids.forEach(id=>ops.push({op:'delete',t,id}));
+        await DB.delKeys(ids.map(id=>rowKey(t,id)));
+        cache[t]=[];emit(t);
+      }
+      if(engine==='cloud'&&ops.length)await fsBatchWrite(ops);
+      Bus.post('*');
+    },
     flush,emit,
   };
 })();
@@ -1134,19 +1595,29 @@ async function createDemoSession(){
   return{uid:id,email};
 }
 
-/* ================= AI BRIDGE (Gemini via FastAPI only; honest local fallback) ================= */
+/* ================= AI BRIDGE (User API Key -> /api/ai/chat proxy; honest local fallback) ================= */
+function getActiveAiProvider(){
+  const cfg=(store.list('user_settings')[0]||{}).ai_config||DEFAULT_AI_CONFIG;
+  const list=Array.isArray(cfg.providers)?cfg.providers:DEFAULT_AI_CONFIG.providers;
+  const active=list.find(p=>p.id===cfg.activeId)||list[0];
+  return active&&active.apiKey?active:null;
+}
 const AI={
   async call(path,body){
-    if(store.engine!=='cloud'||!store.cloudSession)throw new Error('no-backend');
-    const cfg=(store.list('user_settings')[0]||{}).cloud;const base=cfg&&cfg.api;
-    if(!base)throw new Error('no-backend');
-    const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),15000);
+    if(store.engine!=='cloud')throw new Error('demo-mode');
+    if(!FB.auth?.currentUser)throw new Error('no-backend');
+    const provider=body?.providerOverride||getActiveAiProvider();
+    if(!provider||!provider.apiKey)throw new Error('ai-key-missing');
+    const token=await FB.auth.currentUser.getIdToken();
+    const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),25000);
     try{
-      const res=await fetch(base.replace(/\/$/,'')+path,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+store.cloudSession.access_token},body:JSON.stringify(body),signal:ctrl.signal});
-      if(res.status===503)throw new Error('ai-key-missing');
-      if(res.status===429)throw new Error('rate-limited');
-      if(!res.ok)throw new Error('backend-'+res.status);
-      return await res.json();
+      const target=path==='/api/ai/chat'?path:'/api/ai/chat';
+      const res=await fetch(target,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({...body,provider}),signal:ctrl.signal});
+      const data=await res.json().catch(()=>({}));
+      if(res.status===429||data.code==='rate-limited')throw new Error('rate-limited');
+      if(data.code==='ai-key-missing')throw new Error('ai-key-missing');
+      if(!res.ok)throw new Error(data.error||('backend-'+res.status));
+      return data;
     }finally{clearTimeout(timer);}
   },
   matchTopic(text){
@@ -1155,7 +1626,7 @@ const AI={
     LIB.forEach(t=>{let s=0;[t.name.toLowerCase(),...t.aliases].forEach(a=>{if(n.includes(a))s+=a.length;});if(s>bestScore){best=t;bestScore=s;}});
     return bestScore>=4?best:null;
   },
-  localAnswer({message,level,docChunks,history}){
+  localAnswer({message,level,docChunks,history,isDemo}){
     const topic=this.matchTopic(message);
     if(docChunks&&docChunks.length){
       const hits=retrieve(message,docChunks);
@@ -1182,7 +1653,10 @@ const AI={
       else content=topic.levels[useLv]+'\n\nKey points:\n'+topic.points.map(p=>'\u2022 '+p.h+' — '+p.d).join('\n')+'\n\nWorked example ('+topic.example.title+'):\n'+topic.example.steps.join('\n')+'\n\nReal-world use: '+topic.world+'\n\nWatch out: '+topic.mistake.wrong+' '+topic.mistake.fix;
       return{content,source:'local',citations:[],follow:topic.points.slice(0,3).map(p=>'Why does '+p.h.toLowerCase()+' matter?'),topicId:topic.id};
     }
-    return{content:"I'm the local engine — I run fully offline and I'm honest about my limits. Right now I can:\n\n\u2022 Explain any of the 17 built-in topics (Python, Calculus, Data Structures, Linear Algebra) at three levels\n\u2022 Answer questions grounded in a document you attach, with page citations\n\u2022 Generate quizzes and find mistakes in math steps or code\n\nFor open-ended questions like this one, connect the AI backend (Settings \u2192 Sync & Cloud) and Gemini will take over. Try one of the suggestions below meanwhile.",source:'local',citations:[],follow:['Explain the chain rule','What is Big-O?','How do linked lists work?','Explain eigenvalues simply']};
+    const tail=isDemo
+      ?"You're working locally in Demo mode — real AI is disabled here. Sign in to use real AI for learning."
+      :"Add or check your API key in Settings → AI & Custom API Providers to use real AI for open-ended questions.";
+    return{content:"I'm the local engine — I run fully offline and I'm honest about my limits. Right now I can:\n\n\u2022 Explain any of the 17 built-in topics (Python, Calculus, Data Structures, Linear Algebra) at three levels\n\u2022 Answer questions grounded in a document you attach, with page citations\n\u2022 Generate quizzes and find mistakes in math steps or code\n\n"+tail+" Try one of the suggestions below meanwhile.",source:'local',citations:[],follow:['Explain the chain rule','What is Big-O?','How do linked lists work?','Explain eigenvalues simply']};
   }
 };
 
@@ -1430,24 +1904,25 @@ function Avatar({profile,size=32}){
 }
 function useOutside(ref,onOut){useEffect(()=>{const h=e=>{if(ref.current&&!ref.current.contains(e.target))onOut();};document.addEventListener('mousedown',h);document.addEventListener('touchstart',h);return()=>{document.removeEventListener('mousedown',h);document.removeEventListener('touchstart',h);};},[ref,onOut]);}
 function SyncPill(){
-  const{nav}=useApp();const[open,setOpen]=useState(false);const ref=useRef(null);useOutside(ref,()=>setOpen(false));
+  const{nav,signOut}=useApp();const[open,setOpen]=useState(false);const ref=useRef(null);useOutside(ref,()=>setOpen(false));
   const[,force]=useState(0);useEffect(()=>{const u=store.sub('*',()=>force(x=>x+1));return u;},[]);
   const cloud=store.engine==='cloud';const off=!store.online;
-  const label=cloud?(off?'Offline · '+store.outboxCount+' queued':'Cloud · live'):(off?'Offline · vault':'Local vault');
+  const label=cloud?(off?'Offline · '+store.outboxCount+' queued':'Firebase · live'):(off?'Offline · local':'Working locally');
   const color=cloud&&!off?'mint':off?'amber':'violet';
   return <div className="relative" ref={ref}>
     <button onClick={()=>setOpen(o=>!o)} className="hidden sm:flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-[11px] font-semibold border transition-all hover:bg-surface2 focus-ring" style={{color:`var(--${color}-t)`,borderColor:hexA(PALETTE[color],0.35),background:hexA(PALETTE[color],0.08)}}>
       <span className={cls('w-1.5 h-1.5 rounded-full',!off&&'pulse-dot')} style={{background:PALETTE[color]}}/><Icon name={cloud?(off?'wifiOff':'cloud'):(off?'wifiOff':'database')} size={12}/>{label}</button>
     <button onClick={()=>setOpen(o=>!o)} className="sm:hidden p-2 rounded-xl text-mut" aria-label="Sync status"><span className="w-2.5 h-2.5 rounded-full block pulse-dot" style={{background:PALETTE[color]}}/></button>
     {open&&<div className="absolute right-0 top-full mt-2 w-72 card p-4 pop-in z-[45]">
-      <div className="flex items-center gap-2 mb-2"><Icon name={cloud?'cloud':'database'} size={16} className="text-violet"/><span className="font-display font-semibold text-sm">{cloud?'Supabase cloud sync':'On-device vault'}</span></div>
-      <p className="text-xs text-mut mb-3">{cloud?'Every write goes to your Supabase project; Realtime pushes changes to your other devices in ~1s. Offline writes queue and flush on reconnect.':'Data lives in this browser\u2019s IndexedDB vault and syncs live across tabs. Connect Supabase in Settings to sync across devices.'}</p>
+      <div className="flex items-center gap-2 mb-2"><Icon name={cloud?'cloud':'database'} size={16} className="text-violet"/><span className="font-display font-semibold text-sm">{cloud?'Firebase cloud sync':'Working locally (Demo mode)'}</span></div>
+      <p className="text-xs text-mut mb-3">{cloud?'Every write syncs to Firebase Firestore and pushes live across your signed-in devices. Offline edits queue and flush on reconnect.':'Demo mode works locally on sample data without real AI. Sign in to use real AI for learning and sync your own data across devices.'}</p>
       <div className="space-y-1.5 text-xs mb-3">
-        <div className="flex justify-between"><span className="text-mut">Engine</span><span className="font-semibold">{cloud?'Supabase + Realtime':'IndexedDB + BroadcastChannel'}</span></div>
+        <div className="flex justify-between"><span className="text-mut">Engine</span><span className="font-semibold">{cloud?'Firebase Auth + Firestore':'Local Demo Vault'}</span></div>
         <div className="flex justify-between"><span className="text-mut">Connection</span><span className="font-semibold" style={{color:off?'var(--amber-t)':'var(--mint-t)'}}>{off?'Offline':'Online'}</span></div>
         <div className="flex justify-between"><span className="text-mut">Queued writes</span><span className="font-mono">{store.outboxCount}</span></div>
         {store.lastSync&&<div className="flex justify-between"><span className="text-mut">Last sync</span><span>{fmtRel(store.lastSync)}</span></div>}
       </div>
+      {!cloud&&<Btn size="sm" variant="p" icon="login" className="w-full mb-2" onClick={async()=>{setOpen(false);await signOut();nav('/login');}}>Sign in to use real AI</Btn>}
       <Btn size="sm" variant="s" icon="settings" className="w-full" onClick={()=>{setOpen(false);nav('/app/settings');}}>Sync settings</Btn>
     </div>}
   </div>;
@@ -1645,7 +2120,7 @@ function OnboardingCard(){
     </div></div>;
 }
 function DashboardPage(){
-  const{profile,nav}=useApp();
+  const{profile,nav,signOut}=useApp();
   const subjects=useRows('subjects'),deadlines=useRows('deadlines'),attempts=useRows('quiz_attempts'),activity=useRows('study_activity'),progress=useRows('learning_progress');
   const streak=useStreak(activity);
   const hour=new Date().getHours();const greet=hour<5?'Burning the midnight oil':hour<12?'Good morning':hour<17?'Good afternoon':'Good evening';
@@ -1662,9 +2137,9 @@ function DashboardPage(){
   const subjProgress=subjects.map(s=>{const topics=s.lib?topicsOfSubject(s.lib):[];const ps=progress.filter(p=>topics.some(t=>t.id===p.topic_id)||(p.subject_id===s.id));
     return{...s,studied:ps.length,total:topics.length+(s.topics||[]).length,avg:ps.length?Math.round(ps.reduce((a,p)=>a+p.score,0)/ps.length):0};});
   return <div>
-    {profile?.demo&&<div className="card px-4 py-3 mb-5 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.4),background:hexA(PALETTE.amber,0.06)}}>
-      <Icon name="sparkles" size={16} className="text-amber"/><span className="text-sm flex-1">You're exploring <b>Ayesha Khan's demo workspace</b> — every record is sample data you can edit freely.</span>
-      <Btn size="sm" variant="p" onClick={()=>nav('/register')}>Start fresh account</Btn></div>}
+    {(profile?.demo||store.engine!=='cloud')&&<div className="card px-4 py-3 mb-5 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.4),background:hexA(PALETTE.amber,0.06)}}>
+      <Icon name="sparkles" size={16} className="text-amber"/><span className="text-sm flex-1">You're working locally in <b>Demo mode</b> (sample data only, real AI is off). <b>Sign in to use real AI for learning</b> and store your own coursework.</span>
+      <Btn size="sm" variant="p" icon="login" onClick={async()=>{await signOut();nav('/login');}}>Sign in</Btn></div>}
     <OnboardingCard/>
     <div className="flex flex-wrap items-end justify-between gap-3 mb-6">
       <div><h1 className="font-display font-bold text-2xl sm:text-3xl">{greet}, <span className="grad-text">{name}</span></h1>
@@ -2023,7 +2498,7 @@ function DeadlinesPage(){
 <script type="text/babel" data-presets="react">
 /* ================= AI ASSISTANT PAGE ================= */
 function AssistantPage(){
-  const{toast,intent,clearIntent,settings}=useApp();
+  const{toast,intent,clearIntent,settings,nav,signOut}=useApp();
   const convs=useRows('chat_conversations'),msgs=useRows('chat_messages'),docs=useRows('documents'),chunks=useRows('document_chunks');
   const[activeId,setActiveId]=useState(null);const[input,setInput]=useState('');const[busy,setBusy]=useState(false);
   const[level,setLevel]=useState(settings.level||1);const[attachOpen,setAttachOpen]=useState(false);const[listOpen,setListOpen]=useState(false);
@@ -2048,14 +2523,16 @@ function AssistantPage(){
     let answer=null,viaCloud=false;
     try{
       const history=msgs.filter(m=>m.conversation_id===conv.id).slice(-8).map(m=>({role:m.role,content:m.content}));
+      const activeProv=getActiveAiProvider();
       const res=await AI.call('/api/ai/chat',{messages:[...history,{role:'user',content:msg}],level:LEVELS[level],context_chunks:docChunks?docChunks.map(c=>({page:c.page,content:c.content})):[]});
-      answer={content:res.reply,source:'gemini',citations:res.citations||[],follow:res.follow_ups||[]};viaCloud=true;
+      answer={content:res.reply,source:activeProv?.type==='gemini'?'gemini':'custom',citations:res.citations||[],follow:res.follow_ups||[]};viaCloud=true;
     }catch(e){
-      if(e.message==='rate-limited'){toast('AI rate limit reached (30/min). Local engine answered instead.','warn');}
-      else if(e.message==='ai-key-missing'){toast('Backend has no Gemini key — local engine answered.','warn');}
-      else if(e.message!=='no-backend'){toast('AI backend unreachable — local engine answered.','warn');}
+      if(e.message==='demo-mode'){toast('Working locally in Demo mode — sign in to use real AI for learning.','info');}
+      else if(e.message==='rate-limited'){toast('AI rate limit reached. Local engine answered instead.','warn');}
+      else if(e.message==='ai-key-missing'){toast('No API key configured — local engine answered. Add your key in Settings.','info');}
+      else if(e.message!=='no-backend'){toast('AI provider error ('+e.message+') — local engine answered.','warn');}
       await new Promise(r=>setTimeout(r,420));
-      answer=AI.localAnswer({message:msg,level,docChunks});
+      answer=AI.localAnswer({message:msg,level,docChunks,isDemo:store.engine!=='cloud'});
     }
     store.insert('chat_messages',{conversation_id:conv.id,role:'assistant',content:answer.content,source:answer.source,citations:answer.citations||[],follow_ups:answer.follow||[]});
     store.insert('study_activity',{type:'chat',title:'Asked: '+msg.slice(0,50),minutes:1,day:dayKey(new Date()),meta:{}});
@@ -2085,7 +2562,7 @@ function AssistantPage(){
       <div className="px-4 py-3 border-b border-line flex items-center gap-2 flex-wrap shrink-0">
         <IBtn icon="panel" label="Conversations" className="md:hidden" onClick={()=>setListOpen(true)}/>
         <div className="min-w-0 flex-1"><div className="font-display font-semibold text-sm truncate">{active?active.title:'AI Study Assistant'}</div>
-          <div className="text-[10px] text-mut flex items-center gap-1.5">{store.engine==='cloud'?<><Icon name="cloud" size={10}/>Gemini via your backend · falls back to local engine</>:<><Icon name="database" size={10}/>Local engine · 17 topics + your documents</>}</div></div>
+          <div className="text-[10px] text-mut flex items-center gap-1.5 flex-wrap">{store.engine==='cloud'?(getActiveAiProvider()?<><Icon name="cloud" size={10}/>{getActiveAiProvider().name} · falls back to local engine</>:<><Icon name="database" size={10}/>Local engine · add an API key in Settings</>):<><Icon name="database" size={10}/>Working locally (Demo mode — no real AI) · <button type="button" className="text-violet font-semibold hover:underline" onClick={async()=>{await signOut();nav('/login');}}>Sign in to use real AI for learning</button></>}</div></div>
         <select className="inp !w-auto !py-1.5 !text-xs" value={level} onChange={e=>{const v=parseInt(e.target.value);setLevel(v);if(active)store.update('chat_conversations',active.id,{level:v});}} aria-label="Explanation level">
           {LEVELS.map((l,i)=><option key={l} value={i}>{l}</option>)}</select>
         <div className="relative">
@@ -2108,7 +2585,7 @@ function AssistantPage(){
         {thread.map(m=><div key={m.id} className={cls('flex',m.role==='user'?'justify-end':'justify-start')}>
           <div className={cls('max-w-[88%] sm:max-w-[78%] rounded-2xl px-4 py-3',m.role==='user'?'text-white rounded-br-md':'bg-surface2 border border-line rounded-bl-md')} style={m.role==='user'?{background:'linear-gradient(120deg,#7C5CFF,#9D5CFF)'}:{}}>
             {m.role==='assistant'&&<div className="flex items-center gap-1.5 mb-1.5">
-              <Chip color={m.source==='gemini'?'sky':'violet'} className="!text-[9px] !py-0"><Icon name={m.source==='gemini'?'cloud':'database'} size={9}/>{m.source==='gemini'?'Gemini':'Local engine'}</Chip>
+              <Chip color={m.source==='gemini'?'sky':m.source==='custom'?'mint':'violet'} className="!text-[9px] !py-0"><Icon name={m.source==='local'||!m.source?'database':'cloud'} size={9}/>{m.source==='gemini'?'Gemini':m.source==='custom'?'Custom AI':'Local engine'}</Chip>
               {m.citations&&m.citations.length>0&&<Chip color="cyan" className="!text-[9px] !py-0"><Icon name="file" size={9}/>{m.citations.map(c=>'p.'+c.page).join(', ')}</Chip>}</div>}
             <div className="text-sm whitespace-pre-wrap leading-relaxed">{m.content}</div>
             {m.role==='assistant'&&<div className="flex items-center gap-1 mt-2.5 flex-wrap">
@@ -2207,7 +2684,7 @@ function DocumentsPage(){
 
 /* ================= LEARN & QUIZ PAGE ================= */
 function LearnPage(){
-  const{nav,toast,intent,clearIntent,settings}=useApp();
+  const{nav,toast,intent,clearIntent,settings,signOut}=useApp();
   const subjects=useRows('subjects'),progress=useRows('learning_progress');
   const[stage,setStage]=useState('pick');const[topic,setTopic]=useState(null);const[level,setLevel]=useState(settings.level||1);
   const[customTopic,setCustomTopic]=useState(null);
@@ -2275,8 +2752,8 @@ function LearnPage(){
   if(stage==='pick')return <div>
     <PageHead title="Learn & Quiz" sub="Learn → Quiz → Improve · the loop that builds real mastery"/>
     <div className="card px-4 py-3 mb-5 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.mint,0.35),background:hexA(PALETTE.mint,0.05)}}>
-      <Icon name="library" size={17} className="text-mint"/><span className="text-sm flex-1"><b>17-topic offline library</b> — real lessons, worked examples and 102 quiz questions. Works before any API key exists.</span>
-      <Chip color="mint"><Icon name="database" size={10}/>Local engine</Chip></div>
+      <Icon name="library" size={17} className="text-mint"/><span className="text-sm flex-1"><b>17-topic offline library</b> — real lessons, worked examples and 102 quiz questions.{store.engine!=='cloud'&&<> Working locally in Demo mode — <button type="button" className="text-violet font-semibold hover:underline" onClick={async()=>{await signOut();nav('/login');}}>sign in to use real AI for learning</button>.</>}</span>
+      <Chip color="mint"><Icon name="database" size={10}/>{store.engine==='cloud'?'Local library':'Working locally'}</Chip></div>
     <div className="space-y-5">
       {catalog.map(c=><div key={c.key} className="card p-5">
         <div className="flex items-center gap-3 mb-4">
@@ -2309,13 +2786,13 @@ function LearnPage(){
         <div className="flex gap-2 mt-6 flex-wrap">
           <Btn variant="p" icon="chat" onClick={()=>nav('/app/assistant',{ask:'Explain '+customTopic.name})}>Ask the assistant</Btn>
           <Btn variant="s" icon="network" onClick={()=>nav('/app/mindmaps')}>Map it out</Btn></div>
-        <p className="text-[11px] text-mut mt-4">Quizzes for custom topics unlock when the Gemini backend is connected; the 17 built-in topics quiz fully offline.</p>
+        <p className="text-[11px] text-mut mt-4">{store.engine==='cloud'?'Custom topic lessons and quizzes work with your configured AI provider in the Assistant; the 17 built-in topics quiz offline.':'Working locally in Demo mode — sign in to use real AI for learning on custom topics; the 17 built-in topics quiz offline.'}</p>
       </div></div>;
     const t=topic;
     return <div>
       <button className="flex items-center gap-1 text-xs font-semibold text-mut hover:text-violet mb-4" onClick={()=>{logLesson();setStage('pick');}}><Icon name="chevL" size={13}/>All topics</button>
       <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
-        <div><h1 className="font-display font-bold text-2xl">{t.name}</h1><p className="text-sm text-mut mt-0.5">{SUBJECT_DEFS[t.subj].name} · <Chip color="violet" className="!text-[9px] align-middle"><Icon name="database" size={9}/>Local engine</Chip></p></div>
+        <div><h1 className="font-display font-bold text-2xl">{t.name}</h1><p className="text-sm text-mut mt-0.5">{SUBJECT_DEFS[t.subj].name} · <Chip color="violet" className="!text-[9px] align-middle"><Icon name="database" size={9}/>{store.engine==='cloud'?'Local library':'Working locally'}</Chip>{store.engine!=='cloud'&&<button type="button" className="ml-2 text-xs font-semibold text-violet hover:underline" onClick={async()=>{await signOut();nav('/login');}}>Sign in to use real AI for learning</button>}</p></div>
         <Seg options={LEVELS.map((l,i)=>({value:i,label:l}))} value={level} onChange={setLevel}/>
       </div>
       <div className="grid lg:grid-cols-3 gap-4 max-w-6xl">
@@ -2439,7 +2916,7 @@ function LearnPage(){
 <script type="text/babel" data-presets="react">
 /* ================= MISTAKE DETECTIVE PAGE ================= */
 function DetectivePage(){
-  const{nav,toast}=useApp();
+  const{nav,toast,signOut}=useApp();
   const[tab,setTab]=useState('math');
   const[mathText,setMathText]=useState('');const[mathRes,setMathRes]=useState(null);const[hintShown,setHintShown]=useState(false);const[fixShown,setFixShown]=useState(false);
   const[practice,setPractice]=useState(null);const[practiceAns,setPracticeAns]=useState('');const[practiceState,setPracticeState]=useState(null);const[showSteps,setShowSteps]=useState(false);
@@ -2457,8 +2934,9 @@ function DetectivePage(){
     <PageHead title="Mistake Detective" sub="Find the FIRST wrong step in math, or real bugs with line numbers in code" actions={
       <Seg options={[{value:'math',label:'Math steps',icon:'calc'},{value:'code',label:'Code bugs',icon:'code'}]} value={tab} onChange={setTab}/>}/>
     <div className="card px-4 py-2.5 mb-5 flex items-center gap-2 text-xs text-mut flex-wrap">
-      <Chip color="violet"><Icon name="database" size={10}/>Local engine</Chip>
+      <Chip color="violet"><Icon name="database" size={10}/>{store.engine==='cloud'?'Local engine':'Working locally'}</Chip>
       {tab==='math'?'Verifies linear single-variable chains by solving the first equation and substituting into every later step.':'Static rules catch syntax errors, off-by-one indexing, assignment-in-condition, coercion and more.'}
+      {store.engine!=='cloud'&&<button type="button" className="font-semibold text-violet hover:underline" onClick={async()=>{await signOut();nav('/login');}}>Sign in to use real AI for learning</button>}
       <button className="ml-auto font-semibold text-violet hover:underline flex items-center gap-1" onClick={()=>nav('/app/assistant',{ask:tab==='math'?'Help me understand my algebra mistake: '+mathText.slice(0,120):'Review my '+lang+' code: '+code.slice(0,120)})}>Deeper review with assistant<Icon name="arrowR" size={11}/></button></div>
     {tab==='math'?<div className="grid lg:grid-cols-2 gap-4">
       <div>
@@ -2919,13 +3397,10 @@ function ProfilePage(){
   const uploadAvatar=(files)=>{const f=files[0];if(!f)return;
     if(!f.type.startsWith('image/')){toast('Choose an image file.','error');return;}
     const img=new Image();const url=URL.createObjectURL(f);
-    img.onload=async()=>{const cv=document.createElement('canvas');cv.width=256;cv.height=256;const ctx=cv.getContext('2d');
-      const s=Math.min(img.width,img.height);ctx.drawImage(img,(img.width-s)/2,(img.height-s)/2,s,s,0,0,256,256);
-      const dataUrl=cv.toDataURL('image/jpeg',0.85);URL.revokeObjectURL(url);
-      if(store.engine==='cloud'&&store.sb){try{const blob=await new Promise(r=>cv.toBlob(r,'image/jpeg',0.85));
-        const path=store.uid+'/avatar.jpg';await store.sb.storage.from('avatars').upload(path,blob,{upsert:true});
-        const{data}=store.sb.storage.from('avatars').getPublicUrl(path);store.update('profiles',profile.id,{avatar_url:data.publicUrl});toast('Avatar uploaded to Supabase Storage.','success');return;}catch(_){toast('Storage upload failed — saved on device instead.','warn');}}
-      store.update('profiles',profile.id,{avatar_url:dataUrl});toast('Avatar updated.','success');};
+    img.onload=async()=>{const cv=document.createElement('canvas');cv.width=160;cv.height=160;const ctx=cv.getContext('2d');
+      const s=Math.min(img.width,img.height);ctx.drawImage(img,(img.width-s)/2,(img.height-s)/2,s,s,0,0,160,160);
+      const dataUrl=cv.toDataURL('image/jpeg',0.72);URL.revokeObjectURL(url);
+      store.update('profiles',profile.id,{avatar_url:dataUrl});toast('Avatar updated and synced.','success');};
     img.src=url;};
   const totalMin=activity.reduce((a,x)=>a+(x.minutes||0),0);
   return <div className="max-w-3xl">
@@ -3535,9 +4010,7 @@ async function runDiagnostics(onProgress){
 
 /* ================= SETTINGS PAGE ================= */
 function SettingsPage(){
-  const{settings,updateSettings,toast,session,signOut,intent,clearIntent}=useApp();
-  const[cloudForm,setCloudForm]=useState({url:settings.cloud?.url||'',key:settings.cloud?.key||'',api:settings.cloud?.api||''});
-  const[cloudBusy,setCloudBusy]=useState(false);const[cloudAuth,setCloudAuth]=useState(null);const[cloudCreds,setCloudCreds]=useState({email:session?.email&&!session.email.endsWith('@demo.learnyourself.app')?session.email:'',password:''});
+  const{settings,updateSettings,toast,session,signOut,intent,clearIntent,nav}=useApp();
   const[diag,setDiag]=useState(null);const[diagRunning,setDiagRunning]=useState(false);
   const[wipeConfirm,setWipeConfirm]=useState(false);
   const devRef=useRef(null);const diagRef=useRef(null);
@@ -3545,26 +4018,42 @@ function SettingsPage(){
     const failed=res.filter(r=>!r.pass).length;toast(failed?failed+' diagnostic(s) failed — see details.':'All '+res.length+' diagnostics passed.','success');};
   useEffect(()=>{if(intent?.scroll==='devkit'){setTimeout(()=>devRef.current?.scrollIntoView({behavior:'smooth'}),150);clearIntent();}
     if(intent?.scroll==='diagnostics'){setTimeout(()=>diagRef.current?.scrollIntoView({behavior:'smooth'}),150);if(intent.run)runDiag();clearIntent();}},[intent]);
-  const connectCloud=async()=>{
-    if(!/^https:\/\/.+\.supabase\.co/.test(cloudForm.url.trim())){toast('Enter a valid Supabase project URL (https://xxx.supabase.co).','error');return;}
-    if(cloudForm.key.trim().length<20){toast('Enter the anon public key from Supabase → Settings → API.','error');return;}
-    setCloudBusy(true);
-    try{const cfg={url:cloudForm.url.trim(),key:cloudForm.key.trim(),api:cloudForm.api.trim()};
-      const res=await store.connectCloud(cfg);
-      if(res.needAuth){setCloudAuth(cfg);toast('Project reachable. Sign in to your cloud account (or create one and push this workspace).','info');}
-      else{updateSettings({cloud:cfg});toast('Cloud connected — Realtime is live.','success');}
-    }catch(e){toast('Could not connect: '+(e.message||'network error')+'. Local vault keeps working.','error');}
-    setCloudBusy(false);};
-  const cloudSignIn=async()=>{setCloudBusy(true);
-    try{await store.cloudSignIn(cloudCreds.email,cloudCreds.password);updateSettings({cloud:cloudAuth});setCloudAuth(null);toast('Signed in to cloud — workspace synced.','success');}
-    catch(e){toast(e.message||'Cloud sign-in failed.','error');}setCloudBusy(false);};
-  const cloudPush=async()=>{if(cloudCreds.password.length<8){toast('Choose a password of at least 8 characters for the cloud account.','warn');return;}
-    setCloudBusy(true);
-    try{const res=await store.cloudSignUpAndPush(cloudCreds.email,cloudCreds.password);
-      if(res.confirmEmail){toast('Account created — confirm the email, then sign in here.','info');}
-      else{updateSettings({cloud:cloudAuth});setCloudAuth(null);toast('Workspace pushed to Supabase — every row now lives in the cloud.','success');}}
-    catch(e){toast(e.message||'Push failed.','error');}setCloudBusy(false);};
-  const disconnect=async()=>{setCloudBusy(true);await store.disconnectCloud();updateSettings({cloud:null});setCloudBusy(false);toast('Disconnected — back on the local vault.','info');};
+  const aiCfg=settings.ai_config&&Array.isArray(settings.ai_config.providers)?settings.ai_config:DEFAULT_AI_CONFIG;
+  const[editingId,setEditingId]=useState(null);
+  const[editForm,setEditForm]=useState({name:'',type:'gemini',baseUrl:'',model:'',apiKey:''});
+  const[showEditKey,setShowEditKey]=useState(false);
+  const[newProv,setNewProv]=useState({name:'',type:'openai-compatible',baseUrl:'',model:'',apiKey:''});
+  const[showNewKey,setShowNewKey]=useState(false);
+  const[addingProv,setAddingProv]=useState(false);
+  const[testingId,setTestingId]=useState(null);
+  const saveAiCfg=(next)=>updateSettings({ai_config:next});
+  const startEdit=(p)=>{setEditingId(p.id);setEditForm({name:p.name||'',type:p.type||'gemini',baseUrl:p.baseUrl||'',model:p.model||'',apiKey:p.apiKey||''});setShowEditKey(false);};
+  const saveEdit=()=>{
+    if(!editForm.name.trim()){toast('Provider name is required.','error');return;}
+    if(editForm.type!=='gemini'&&!/^https:\/\/\S+/i.test(editForm.baseUrl.trim())){toast('Provider URL must start with https://','error');return;}
+    const next={...aiCfg,providers:aiCfg.providers.map(p=>p.id===editingId?{...p,name:editForm.name.trim(),type:editForm.type,baseUrl:editForm.baseUrl.trim(),model:editForm.model.trim(),apiKey:editForm.apiKey.trim()}:p)};
+    saveAiCfg(next);setEditingId(null);toast('API provider updated and synced.','success');
+  };
+  const addCustomProvider=(e)=>{
+    e.preventDefault();
+    if(!newProv.name.trim()){toast('Enter a provider name.','error');return;}
+    if(!/^https:\/\/\S+/i.test(newProv.baseUrl.trim())){toast('Provider URL must start with https://','error');return;}
+    if(!newProv.apiKey.trim()||newProv.apiKey.trim().length<8){toast('Enter a valid API key.','error');return;}
+    const id='custom-'+uuid().slice(0,8);
+    const entry={id,name:newProv.name.trim(),type:newProv.type,baseUrl:newProv.baseUrl.trim(),model:newProv.model.trim()||(newProv.type==='gemini'?'gemini-4-hydrogen':'gpt-4o-mini'),apiKey:newProv.apiKey.trim()};
+    saveAiCfg({activeId:id,providers:[...aiCfg.providers,entry]});
+    setNewProv({name:'',type:'openai-compatible',baseUrl:'',model:'',apiKey:''});setAddingProv(false);setShowNewKey(false);
+    toast('Custom API provider added & activated.','success');
+  };
+  const testProvider=async(p)=>{
+    if(!p.apiKey){toast('Enter an API key first to test.','error');return;}
+    setTestingId(p.id);
+    try{
+      await AI.call('/api/ai/chat',{messages:[{role:'user',content:'Reply with OK.'}],level:'Beginner',providerOverride:p});
+      toast(p.name+' connected successfully!','success');
+    }catch(ex){toast(p.name+' test failed: '+ex.message,'error');}
+    setTestingId(null);
+  };
   const exportJSON=()=>{const dump={exported_at:nowISO(),tables:Object.fromEntries(TABLES.map(t=>[t,store.list(t)]))};
     download('learnyourself-workspace.json',JSON.stringify(dump,null,2),'application/json');toast('Workspace exported as JSON.','success');};
   const Section=({icon,title,sub,children,innerRef})=><div ref={innerRef} className="card p-5 sm:p-6 mb-4">
@@ -3596,33 +4085,97 @@ function SettingsPage(){
         <Slider label="Voice pitch" value={settings.tts_pitch} min={0.5} max={2} step={0.1} onChange={v=>updateSettings({tts_pitch:v})} fmt={v=>v.toFixed(1)}/>
       </div>
     </Section>
-    <Section icon="cloud" title="Sync & Cloud" sub="The local vault works fully offline and syncs across tabs. Connect Supabase for true cross-device sync with Realtime.">
+    <Section icon="key" title="AI & Custom API Providers" sub="Use your Gemini API key (default) or add custom API providers with any HTTPS provider URL and key.">
+      {store.engine!=='cloud'&&<div className="rounded-xl border p-3.5 mb-4 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.4),background:hexA(PALETTE.amber,0.07)}}>
+        <Icon name="info" size={15} className="text-amber shrink-0"/>
+        <span className="text-xs flex-1">Working locally in Demo mode — real AI calls are disabled. <b>Sign in to use real AI for learning</b> with your own Gemini or custom provider API key.</span>
+        <Btn size="sm" variant="p" icon="login" onClick={async()=>{await signOut();nav('/login');}}>Sign in</Btn>
+      </div>}
+      <div className="space-y-2.5 mb-4">
+        {aiCfg.providers.map(p=>{
+          const isActive=aiCfg.activeId===p.id;
+          const isEditing=editingId===p.id;
+          return <div key={p.id} className={cls('rounded-xl border p-3.5 transition-colors',isActive?'border-violet bg-violet/6':'border-line bg-surface2')}>
+            {!isEditing?<>
+              <div className="flex items-start justify-between gap-2 flex-wrap">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-semibold text-sm">{p.name}</span>
+                    <Chip color={p.type==='gemini'?'sky':'violet'} className="!text-[10px]">{p.type==='gemini'?'Gemini':p.type==='anthropic'?'Anthropic':'OpenAI-compatible'}</Chip>
+                    {isActive&&<Chip color="mint" className="!text-[10px]"><Icon name="checkCircle" size={10}/>Active</Chip>}
+                  </div>
+                  <div className="text-[11px] text-mut mt-1 font-mono truncate">{p.baseUrl||'https://generativelanguage.googleapis.com'} · {p.model||'default model'}</div>
+                  <div className="text-[11px] text-mut mt-0.5">{p.apiKey?`API key saved (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'No API key entered yet'}</div>
+                </div>
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {!isActive&&<Btn size="sm" variant="p" onClick={()=>{saveAiCfg({...aiCfg,activeId:p.id});toast(p.name+' set as active AI provider.','success');}}>Use</Btn>}
+                  <Btn size="sm" variant="s" loading={testingId===p.id} onClick={()=>testProvider(p)}>Test</Btn>
+                  <Btn size="sm" variant="s" icon="pencil" onClick={()=>startEdit(p)}>Edit</Btn>
+                  {p.id!=='gemini-default'&&<Btn size="sm" variant="ghost" icon="trash" onClick={()=>{
+                    const rest=aiCfg.providers.filter(x=>x.id!==p.id);
+                    saveAiCfg({activeId:isActive?(rest[0]?.id||'gemini-default'):aiCfg.activeId,providers:rest});
+                    toast('Provider removed.','info');
+                  }} aria-label="Delete provider"/>}
+                </div>
+              </div>
+            </>:<div className="space-y-3">
+              <div className="grid sm:grid-cols-2 gap-3">
+                <Field label="Provider name"><input className="inp" value={editForm.name} onChange={e=>setEditForm(f=>({...f,name:e.target.value}))}/></Field>
+                <Field label="Model"><input className="inp" value={editForm.model} onChange={e=>setEditForm(f=>({...f,model:e.target.value}))} placeholder={editForm.type==='gemini'?'gemini-4-hydrogen':'gpt-4o-mini'}/></Field>
+              </div>
+              {editForm.type!=='gemini'&&<Field label="Provider URL"><input className="inp" value={editForm.baseUrl} onChange={e=>setEditForm(f=>({...f,baseUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>}
+              {editForm.type==='gemini'&&<Field label="Provider URL (optional custom Gemini endpoint)"><input className="inp" value={editForm.baseUrl} onChange={e=>setEditForm(f=>({...f,baseUrl:e.target.value}))} placeholder="https://generativelanguage.googleapis.com"/></Field>}
+              <Field label="API Key"><div className="relative">
+                <input className="inp !pr-10" type={showEditKey?'text':'password'} value={editForm.apiKey} onChange={e=>setEditForm(f=>({...f,apiKey:e.target.value}))} placeholder={editForm.type==='gemini'?'AQ.Ab8RN6... (your Gemini API key)':'Paste provider API key'}/>
+                <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowEditKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showEditKey?'eyeOff':'eye'} size={15}/></button>
+              </div></Field>
+              <div className="flex gap-2">
+                <Btn size="sm" variant="p" icon="check" onClick={saveEdit}>Save</Btn>
+                <Btn size="sm" variant="ghost" onClick={()=>setEditingId(null)}>Cancel</Btn>
+              </div>
+            </div>}
+          </div>;
+        })}
+      </div>
+      {!addingProv
+        ?<Btn size="sm" variant="s" icon="plus" onClick={()=>setAddingProv(true)}>Add custom API provider</Btn>
+        :<form onSubmit={addCustomProvider} className="rounded-xl border border-line2 bg-surface2 p-4 space-y-3">
+          <div className="flex items-center justify-between"><span className="text-sm font-semibold">Add custom API provider</span><IBtn icon="x" label="Cancel" onClick={()=>setAddingProv(false)}/></div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <Field label="Provider name"><input className="inp" value={newProv.name} onChange={e=>setNewProv(f=>({...f,name:e.target.value}))} placeholder="OpenAI / OpenRouter / Groq / Custom"/></Field>
+            <Field label="API format"><select className="inp" value={newProv.type} onChange={e=>setNewProv(f=>({...f,type:e.target.value}))}>
+              <option value="openai-compatible">OpenAI-compatible (/chat/completions)</option>
+              <option value="gemini">Gemini</option>
+              <option value="anthropic">Anthropic (/messages)</option>
+            </select></Field>
+          </div>
+          <div className="grid sm:grid-cols-2 gap-3">
+            <Field label="Provider URL"><input className="inp" value={newProv.baseUrl} onChange={e=>setNewProv(f=>({...f,baseUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
+            <Field label="Model name"><input className="inp" value={newProv.model} onChange={e=>setNewProv(f=>({...f,model:e.target.value}))} placeholder={newProv.type==='gemini'?'gemini-4-hydrogen':'gpt-4o-mini'}/></Field>
+          </div>
+          <Field label="API Key"><div className="relative">
+            <input className="inp !pr-10" type={showNewKey?'text':'password'} value={newProv.apiKey} onChange={e=>setNewProv(f=>({...f,apiKey:e.target.value}))} placeholder="Enter your provider API key"/>
+            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowNewKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showNewKey?'eyeOff':'eye'} size={15}/></button>
+          </div></Field>
+          <div className="flex gap-2">
+            <Btn type="submit" size="sm" variant="p" icon="plus">Save & activate provider</Btn>
+            <Btn type="button" size="sm" variant="ghost" onClick={()=>setAddingProv(false)}>Cancel</Btn>
+          </div>
+        </form>}
+    </Section>
+    <Section icon="cloud" title="Sync & Cloud" sub="Signed-in accounts sync live across every device with Firebase Auth and Firestore Realtime.">
       <div className="rounded-xl border border-line bg-surface2 p-4 mb-4 space-y-1.5 text-xs">
-        <div className="flex justify-between"><span className="text-mut">Engine</span><span className="font-semibold">{store.engine==='cloud'?'Supabase cloud + Realtime':'IndexedDB vault + live tab channel'}</span></div>
+        <div className="flex justify-between"><span className="text-mut">Engine</span><span className="font-semibold">{store.engine==='cloud'?'Firebase Auth + Firestore Realtime':'IndexedDB demo vault (local only)'}</span></div>
+        <div className="flex justify-between"><span className="text-mut">Account</span><span className="font-semibold truncate max-w-[60%]">{session?.email||'Demo'}</span></div>
         <div className="flex justify-between"><span className="text-mut">Connection</span><span className="font-semibold" style={{color:store.online?'var(--mint-t)':'var(--amber-t)'}}>{store.online?'Online':'Offline'}</span></div>
         <div className="flex justify-between"><span className="text-mut">Queued offline writes</span><span className="font-mono">{store.outboxCount}</span></div>
+        {store.lastSync&&<div className="flex justify-between"><span className="text-mut">Last synced</span><span>{fmtRel(store.lastSync)}</span></div>}
         {store.outboxCount>0&&<Btn size="sm" variant="s" icon="refresh" onClick={()=>{store.flush();toast('Flushing queued writes…','info');}}>Flush now</Btn>}
       </div>
       {store.engine==='cloud'
-        ?<div className="flex items-center gap-3 flex-wrap"><Chip color="mint"><Icon name="checkCircle" size={11}/>Cloud connected</Chip>
-          <Btn variant="s" icon="cloudOff" loading={cloudBusy} onClick={disconnect}>Disconnect (keep local vault)</Btn></div>
-        :cloudAuth
-        ?<div className="space-y-3">
-          <p className="text-xs" style={{color:'var(--mint-t)'}}>Project reachable ✓ — sign in with an existing cloud account, or create one and push this workspace's rows into it.</p>
-          <div className="grid sm:grid-cols-2 gap-3">
-            <Field label="Cloud email"><input className="inp" type="email" value={cloudCreds.email} onChange={e=>setCloudCreds(c=>({...c,email:e.target.value}))}/></Field>
-            <Field label="Cloud password"><input className="inp" type="password" value={cloudCreds.password} onChange={e=>setCloudCreds(c=>({...c,password:e.target.value}))}/></Field></div>
-          <div className="flex gap-2 flex-wrap"><Btn variant="p" icon="login" loading={cloudBusy} onClick={cloudSignIn}>Sign in to cloud</Btn>
-            <Btn variant="g" icon="upload" loading={cloudBusy} onClick={cloudPush}>Create account & push workspace</Btn>
-            <Btn variant="ghost" onClick={()=>setCloudAuth(null)}>Cancel</Btn></div>
-        </div>
-        :<div className="space-y-3">
-          <div className="grid sm:grid-cols-2 gap-3">
-            <Field label="Supabase URL"><input className="inp" placeholder="https://xxx.supabase.co" value={cloudForm.url} onChange={e=>setCloudForm(f=>({...f,url:e.target.value}))}/></Field>
-            <Field label="Anon public key"><input className="inp" placeholder="eyJ…" value={cloudForm.key} onChange={e=>setCloudForm(f=>({...f,key:e.target.value}))}/></Field></div>
-          <Field label="FastAPI base URL (Gemini backend)" hint="AI answers are labeled Gemini or Local engine — never faked."><input className="inp" placeholder="https://your-api.onrender.com" value={cloudForm.api} onChange={e=>setCloudForm(f=>({...f,api:e.target.value}))}/></Field>
-          <Btn variant="p" icon="cloud" loading={cloudBusy} onClick={connectCloud}>Connect cloud</Btn>
-        </div>}
+        ?<div className="flex items-center gap-3 flex-wrap"><Chip color="mint"><Icon name="checkCircle" size={11}/>Firebase cloud sync active</Chip></div>
+        :<div className="flex items-center gap-3 flex-wrap"><Chip color="amber"><Icon name="database" size={11}/>Working locally (Demo mode)</Chip>
+          <Btn size="sm" variant="p" icon="login" onClick={async()=>{await signOut();nav('/login');}}>Sign in to use real AI & sync</Btn></div>}
     </Section>
     <Section icon="shield" title="Diagnostics" sub="26 real assertions: mastery math, retrieval honesty, detectives, CRUD + undo, isolation, exports." innerRef={diagRef}>
       <Btn variant="p" icon="shield" loading={diagRunning} onClick={runDiag}>{diag?'Run again':'Run self-tests'}</Btn>
@@ -3670,15 +4223,33 @@ function AuthFrame({children,title,sub,wide}){
     </div></div>;
 }
 function LoginPage(){
-  const{nav,toast,afterAuth}=useApp();
-  const[form,setForm]=useState({email:'',password:''});const[show,setShow]=useState(false);const[err,setErr]=useState({});const[busy,setBusy]=useState(false);const[demoBusy,setDemoBusy]=useState(false);
+  const{nav,toast,afterAuth,intent,clearIntent}=useApp();
+  const[form,setForm]=useState({email:'',password:''});const[show,setShow]=useState(false);const[err,setErr]=useState({});const[busy,setBusy]=useState(false);const[gBusy,setGBusy]=useState(false);const[demoBusy,setDemoBusy]=useState(false);
+  useEffect(()=>{if(intent?.email){setForm(f=>({...f,email:intent.email}));clearIntent();}},[intent]);
   const submit=async(e)=>{e&&e.preventDefault();const errs={};
     if(!/^\S+@\S+\.\S+$/.test(form.email))errs.email='Enter a valid email.';if(!form.password)errs.password='Enter your password.';
     if(Object.keys(errs).length){setErr(errs);return;}
     setBusy(true);setErr({});
-    try{const sess=await store.loginLocal(form.email,form.password);afterAuth(sess);toast('Welcome back!','success');}
-    catch(ex){setErr({password:ex.message});}
+    try{
+      const sess=await store.loginFirebase(form.email,form.password);
+      if(sess.requiresVerification){
+        afterAuth(sess);
+        toast('Please verify your email using the verification link sent to your inbox.','info');
+        nav('/verify',sess.verifyInfo);
+      }else{
+        afterAuth(sess);
+        toast('Welcome back! Synced with your previous data.','success');
+      }
+    }catch(ex){setErr({password:ex.message});}
     setBusy(false);};
+  const google=async()=>{setGBusy(true);setErr({});
+    try{
+      const sess=await store.loginWithGoogle();
+      afterAuth(sess);
+      if(!sess.requiresGoogleOnboarding)toast('Signed in with Google — synced across devices.','success');
+    }
+    catch(ex){setErr({password:ex.message});}
+    setGBusy(false);};
   const demo=async()=>{setDemoBusy(true);try{const sess=await createDemoSession();afterAuth(sess);toast('Demo workspace ready — Ayesha\'s 6 weeks of study data.','success');}catch(ex){toast('Demo failed: '+ex.message,'error');}setDemoBusy(false);};
   return <AuthFrame title="Welcome back" sub="Sign in to your workspace — it's waiting on every device.">
     <form onSubmit={submit} className="space-y-4">
@@ -3689,16 +4260,19 @@ function LoginPage(){
       <div className="flex justify-end"><button type="button" className="text-xs font-semibold text-violet hover:underline" onClick={()=>nav('/forgot')}>Forgot password?</button></div>
       <Btn variant="p" size="lg" icon="login" className="w-full" loading={busy} type="submit">Sign in</Btn>
     </form>
-    <div className="flex items-center gap-3 my-5"><div className="flex-1 h-px bg-line"/><span className="text-[10px] text-mut uppercase tracking-wider">or</span><div className="flex-1 h-px bg-line"/></div>
-    <Btn variant="g" size="lg" icon="sparkles" className="w-full" loading={demoBusy} onClick={demo}>Explore demo — one click</Btn>
-    <p className="text-[11px] text-mut text-center mt-2">Signs in anonymously and clones a labeled demo workspace: 4 subjects, 10 deadlines, 18 attempts, 56 days of activity.</p>
+    <div className="flex items-center gap-3 my-4"><div className="flex-1 h-px bg-line"/><span className="text-[10px] text-mut uppercase tracking-wider">or</span><div className="flex-1 h-px bg-line"/></div>
+    <div className="space-y-2.5">
+      <Btn variant="s" size="lg" icon="user" className="w-full" loading={gBusy} onClick={google}>Continue with Google</Btn>
+      <Btn variant="g" size="lg" icon="sparkles" className="w-full" loading={demoBusy} onClick={demo}>Explore demo — one click</Btn>
+    </div>
+    <p className="text-[11px] text-mut text-center mt-2">Demo mode clones sample data locally: 4 subjects, 10 deadlines, 18 attempts, 56 days of activity.</p>
     <p className="text-sm text-mut text-center mt-5">New here? <button className="font-semibold text-violet hover:underline" onClick={()=>nav('/register')}>Create an account</button></p>
   </AuthFrame>;
 }
 function RegisterPage(){
   const{nav,toast,afterAuth}=useApp();
-  const[form,setForm]=useState({name:'',email:'',password:'',confirm:'',university:'',degree:'BS Computer Science',semester:1,learning_style:'Visual'});
-  const[err,setErr]=useState({});const[busy,setBusy]=useState(false);
+  const[form,setForm]=useState({name:'',email:'',password:'',confirm:'',university:'',degree:'BS Computer Science',semester:1,learning_style:'Visual',apiKey:'',useCustomApi:false,providerName:'',providerType:'openai-compatible',providerUrl:'',providerModel:''});
+  const[showKey,setShowKey]=useState(false);const[err,setErr]=useState({});const[busy,setBusy]=useState(false);const[gBusy,setGBusy]=useState(false);
   const strength=form.password.length>=12&&/\d/.test(form.password)&&/[A-Z]/.test(form.password)?3:form.password.length>=8?2:form.password.length>0?1:0;
   const submit=async(e)=>{e.preventDefault();const errs={};
     if(!form.name.trim())errs.name='Your name, please.';
@@ -3706,16 +4280,31 @@ function RegisterPage(){
     if(form.password.length<8)errs.password='At least 8 characters.';
     if(form.confirm!==form.password)errs.confirm='Passwords do not match.';
     if(!form.university.trim())errs.university='Where do you study?';
+    if(form.useCustomApi&&!/^https:\/\/\S+/i.test(form.providerUrl.trim()))errs.providerUrl='Provider URL must start with https://';
+    if(!form.apiKey.trim()||form.apiKey.trim().length<8)errs.apiKey='Enter your API key (we do not provide one).';
     if(Object.keys(errs).length){setErr(errs);return;}
     setBusy(true);setErr({});
-    try{const sess=await store.registerLocal(form);afterAuth(sess);toast('Account created — your workspace starts fresh. Follow the checklist!','success');}
-    catch(ex){setErr({email:ex.message});}
+    try{
+      const sess=await store.registerFirebase(form);
+      afterAuth(sess);
+      toast('Verification link sent to your email — open it to verify your account.','success');
+      nav('/verify',sess.verifyInfo);
+    }catch(ex){setErr({email:ex.message});}
     setBusy(false);};
-  return <AuthFrame title="Create your account" sub="Fresh workspace, onboarding checklist, and the full offline library from second one." wide>
+  const google=async()=>{setGBusy(true);setErr({});
+    try{
+      const sess=await store.loginWithGoogle();
+      afterAuth(sess);
+      if(!sess.requiresGoogleOnboarding)toast('Signed in with Google — using your existing account.','success');
+    }
+    catch(ex){setErr({email:ex.message});}
+    setGBusy(false);};
+  return <AuthFrame title="Create your account" sub="Fresh workspace, email verification link, your own API key, and live sync across devices." wide>
     <form onSubmit={submit} className="space-y-4">
       <div className="grid sm:grid-cols-2 gap-4">
         <Field label="Full name" error={err.name}><input className={cls('inp',err.name&&'inp-err')} value={form.name} onChange={e=>setForm(f=>({...f,name:e.target.value}))} placeholder="Ayesha Khan" autoFocus/></Field>
         <Field label="Email" error={err.email}><input className={cls('inp',err.email&&'inp-err')} type="email" value={form.email} onChange={e=>setForm(f=>({...f,email:e.target.value}))} placeholder="you@university.edu"/></Field>
+        {err.email&&/already exists/i.test(err.email)&&<div className="sm:col-span-2 -mt-2"><button type="button" className="text-xs font-semibold text-violet hover:underline" onClick={()=>nav('/login',{email:form.email})}>Sign in with {form.email} to load your previous data →</button></div>}
         <Field label="Password" error={err.password}><input className={cls('inp',err.password&&'inp-err')} type="password" value={form.password} onChange={e=>setForm(f=>({...f,password:e.target.value}))} placeholder="8+ characters"/>
           <div className="flex gap-1 mt-1.5">{[1,2,3].map(i=><div key={i} className="h-1 flex-1 rounded-full transition-colors" style={{background:strength>=i?PALETTE[strength===3?'mint':strength===2?'amber':'coral']:'var(--surface2)'}}/>)}</div></Field>
         <Field label="Confirm password" error={err.confirm}><input className={cls('inp',err.confirm&&'inp-err')} type="password" value={form.confirm} onChange={e=>setForm(f=>({...f,confirm:e.target.value}))} placeholder="Repeat it"/></Field>
@@ -3733,60 +4322,114 @@ function RegisterPage(){
             <button type="button" key={s.v} title={s.v} onClick={()=>setForm(f=>({...f,learning_style:s.v}))} className={cls('flex flex-col items-center gap-1 py-2 rounded-xl border text-[9px] font-semibold transition-all focus-ring',form.learning_style===s.v?'border-violet bg-violet/12 text-violet':'border-line text-mut')}>
               <Icon name={s.icon} size={15}/>{s.v.slice(0,6)}</button>)}</div></Field>
       </div>
-      <Btn variant="g" size="lg" icon="userPlus" className="w-full" loading={busy} type="submit">Create account</Btn>
+      <div className="rounded-xl border border-line bg-surface2 p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2 text-xs font-semibold"><Icon name="key" size={14} className="text-violet"/>{form.useCustomApi?'Custom API Provider':'Gemini API Key (Default)'}</div>
+          <button type="button" className="text-[11px] font-semibold text-violet hover:underline" onClick={()=>setForm(f=>({...f,useCustomApi:!f.useCustomApi}))}>
+            {form.useCustomApi?'Use default Gemini key':'Use custom provider URL'}
+          </button>
+        </div>
+        {form.useCustomApi&&<div className="grid sm:grid-cols-2 gap-3">
+          <Field label="Provider name"><input className="inp" value={form.providerName} onChange={e=>setForm(f=>({...f,providerName:e.target.value}))} placeholder="OpenAI / OpenRouter / Groq"/></Field>
+          <Field label="Provider URL" error={err.providerUrl}><input className={cls('inp',err.providerUrl&&'inp-err')} value={form.providerUrl} onChange={e=>setForm(f=>({...f,providerUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
+        </div>}
+        <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key. Enter your own key (default Gemini style: AQ.Ab8RN6...).">
+          <div className="relative">
+            <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste your provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
+            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
+          </div>
+        </Field>
+      </div>
+      <Btn variant="g" size="lg" icon="userPlus" className="w-full" loading={busy} type="submit">Create account & send verification link</Btn>
+      <div className="flex items-center gap-3"><div className="flex-1 h-px bg-line"/><span className="text-[10px] text-mut uppercase tracking-wider">or</span><div className="flex-1 h-px bg-line"/></div>
+      <Btn type="button" variant="s" size="lg" icon="user" className="w-full" loading={gBusy} onClick={google}>Continue with Google</Btn>
       <p className="text-sm text-mut text-center">Already registered? <button type="button" className="font-semibold text-violet hover:underline" onClick={()=>nav('/login')}>Sign in</button></p>
     </form>
   </AuthFrame>;
 }
+function VerifyPage(){
+  const{toast,intent,clearIntent,afterAuth,signOut,session}=useApp();
+  const initial=intent?.email?intent:(store.pendingVerify||{email:session?.email||FB.auth?.currentUser?.email||'',sentAt:0});
+  const[info,setInfo]=useState(initial);
+  const[statusMsg,setStatusMsg]=useState('');const[err,setErr]=useState('');const[checking,setChecking]=useState(false);const[resending,setResending]=useState(false);
+  const[cooldown,setCooldown]=useState(()=>initial?.sentAt&&Date.now()-initial.sentAt<30000?Math.ceil((30000-(Date.now()-initial.sentAt))/1000):0);
+  useEffect(()=>{if(intent?.email){setInfo(intent);clearIntent();}},[intent]);
+  useEffect(()=>{if(cooldown<=0)return;const t=setTimeout(()=>setCooldown(c=>c-1),1000);return()=>clearTimeout(t);},[cooldown]);
+  const checkVerified=async()=>{
+    setChecking(true);setErr('');setStatusMsg('');
+    try{
+      const res=await store.checkVerificationStatus();
+      if(res?.verified===false){
+        const msg='Your email is not verified yet. Open the verification link in your inbox (or Spam/Junk folder), then try again.';
+        setErr(msg);
+        toast('Not verified yet — click the link in your email first.','info');
+      }else{
+        afterAuth(res);
+        toast('Email verified — welcome to LearnYourself!','success');
+      }
+    }catch(ex){setErr(ex.message);}
+    setChecking(false);
+  };
+  const resend=async()=>{
+    setResending(true);setErr('');setStatusMsg('');
+    try{
+      const v=await store.sendFirebaseVerification();
+      setInfo(v);
+      setCooldown(30);
+      setStatusMsg('A fresh verification link has been sent to '+(v.email||'your email')+'.');
+      toast('Verification email resent — check your inbox.','success');
+    }catch(ex){setErr(ex.message);}
+    setResending(false);
+  };
+  const targetEmail=info?.email||session?.email||FB.auth?.currentUser?.email||'';
+  return <AuthFrame title="Verify your email" sub={targetEmail?'We sent a verification link to '+targetEmail+'.':'We sent a verification link to your email address.'}>
+    <div className="space-y-4">
+      <div className="rounded-xl border p-4 space-y-2" style={{borderColor:hexA(PALETTE.cyan,0.35),background:hexA(PALETTE.cyan,0.06)}}>
+        <div className="flex items-center gap-2 text-sm font-semibold" style={{color:'var(--cyan-t)'}}><Icon name="mail" size={16}/>Check your inbox</div>
+        <p className="text-xs text-mut leading-relaxed">Click the verification link sent to <b>{targetEmail||'your email address'}</b>. Once you've confirmed the link, come back here and click the button below.</p>
+        <p className="text-[11px] text-mut">Don't see it? Check your Spam or Promotions folder.</p>
+      </div>
+      {statusMsg&&<div className="rounded-xl border px-3.5 py-2.5 text-xs flex items-center gap-2" style={{borderColor:hexA(PALETTE.mint,0.4),background:hexA(PALETTE.mint,0.08),color:'var(--mint-t)'}}><Icon name="checkCircle" size={14}/><span>{statusMsg}</span></div>}
+      {err&&<div className="rounded-xl border px-3.5 py-2.5 text-xs flex items-start gap-2" style={{borderColor:hexA(PALETTE.coral,0.45),background:hexA(PALETTE.coral,0.08),color:'var(--coral-t)'}}><Icon name="warn" size={14} style={{marginTop:1,flexShrink:0}}/><span>{err}</span></div>}
+      <Btn variant="g" size="lg" icon="checkCircle" className="w-full" loading={checking} onClick={checkVerified}>I've Verified My Email</Btn>
+      <Btn variant="s" size="md" icon="refresh" className="w-full" loading={resending} disabled={resending||cooldown>0} onClick={resend}>
+        {resending?'Sending verification email…':cooldown>0?`Resend Verification Email (${cooldown}s)`:'Resend Verification Email'}
+      </Btn>
+      <div className="flex items-center justify-center pt-1">
+        <button type="button" className="text-xs text-mut hover:text-ink" onClick={signOut}>Use another account</button>
+      </div>
+    </div>
+  </AuthFrame>;
+}
 function ForgotPage(){
   const{nav,toast}=useApp();
-  const[email,setEmail]=useState('');const[err,setErr]=useState('');const[busy,setBusy]=useState(false);const[code,setCode]=useState(null);
+  const[email,setEmail]=useState('');const[err,setErr]=useState('');const[busy,setBusy]=useState(false);const[sent,setSent]=useState(false);
   const submit=async(e)=>{e.preventDefault();
     if(!/^\S+@\S+\.\S+$/.test(email)){setErr('Enter a valid email.');return;}
     setBusy(true);setErr('');
-    if(store._pendingClient||store.sb){try{await store.cloudResetEmail(email,location.origin+location.pathname+'#/reset');toast('Reset email sent — check your inbox.','success');setBusy(false);return;}catch(ex){setErr(ex.message);setBusy(false);return;}}
-    try{const c=await store.requestReset(email);setCode(c);}catch(ex){setErr(ex.message);}
+    try{await store.sendFirebaseReset(email);setSent(true);toast('Password reset email sent — check your inbox.','success');}
+    catch(ex){setErr(ex.message);}
     setBusy(false);};
-  return <AuthFrame title="Reset your password" sub="We'll get you back into your workspace.">
-    {code
+  return <AuthFrame title="Reset your password" sub="We'll email you a link to reset your password.">
+    {sent
       ?<div className="space-y-4">
         <div className="rounded-xl border p-4" style={{borderColor:hexA(PALETTE.mint,0.4),background:hexA(PALETTE.mint,0.07)}}>
-          <div className="flex items-center gap-2 text-sm font-semibold mb-1" style={{color:'var(--mint-t)'}}><Icon name="key" size={15}/>Your reset code</div>
-          <p className="text-xs text-mut mb-2">Local mode has no email service, so the code is shown here honestly. With Supabase connected, a real reset email is sent instead.</p>
-          <div className="flex items-center gap-2"><span className="font-mono font-bold text-2xl tracking-[0.3em]">{code}</span>
-            <Btn size="sm" variant="s" icon="copy" onClick={()=>{navigator.clipboard?.writeText(code);toast('Code copied.','success');}}>Copy</Btn></div>
-          <p className="text-[10px] text-mut mt-2">Expires in 15 minutes.</p></div>
-        <Btn variant="p" size="lg" icon="arrowR" className="w-full" onClick={()=>nav('/reset',{email,code})}>Continue to reset</Btn>
+          <div className="flex items-center gap-2 text-sm font-semibold mb-1" style={{color:'var(--mint-t)'}}><Icon name="checkCircle" size={15}/>Reset link sent</div>
+          <p className="text-xs text-mut">Check your inbox at <b>{email}</b> and follow the link to choose a new password.</p>
+        </div>
+        <Btn variant="p" size="lg" icon="login" className="w-full" onClick={()=>nav('/login')}>Back to sign in</Btn>
       </div>
       :<form onSubmit={submit} className="space-y-4">
         <Field label="Account email" error={err}><input className={cls('inp',err&&'inp-err')} type="email" value={email} onChange={e=>setEmail(e.target.value)} placeholder="you@university.edu" autoFocus/></Field>
-        <Btn variant="p" size="lg" icon="mail" className="w-full" loading={busy} type="submit">Send reset {store.sb||store._pendingClient?'email':'code'}</Btn>
+        <Btn variant="p" size="lg" icon="mail" className="w-full" loading={busy} type="submit">Send reset email</Btn>
         <p className="text-sm text-mut text-center"><button type="button" className="font-semibold text-violet hover:underline" onClick={()=>nav('/login')}>Back to sign in</button></p>
       </form>}
   </AuthFrame>;
 }
 function ResetPage(){
-  const{nav,toast,intent,clearIntent}=useApp();
-  const[form,setForm]=useState({email:'',code:'',password:'',confirm:''});const[err,setErr]=useState({});const[busy,setBusy]=useState(false);
-  useEffect(()=>{if(intent?.email){setForm(f=>({...f,email:intent.email,code:intent.code||''}));clearIntent();}},[intent]);
-  const submit=async(e)=>{e.preventDefault();const errs={};
-    if(!/^\S+@\S+\.\S+$/.test(form.email))errs.email='Valid email required.';
-    if(!/^\d{6}$/.test(form.code.trim()))errs.code='6-digit code from the previous step.';
-    if(form.password.length<8)errs.password='At least 8 characters.';
-    if(form.confirm!==form.password)errs.confirm='Passwords do not match.';
-    if(Object.keys(errs).length){setErr(errs);return;}
-    setBusy(true);
-    try{await store.resetPassword(form.email,form.code,form.password);toast('Password updated — sign in with the new one.','success');nav('/login');}
-    catch(ex){setErr({code:ex.message});}
-    setBusy(false);};
-  return <AuthFrame title="Choose a new password" sub="Enter the code you received and your new password.">
-    <form onSubmit={submit} className="space-y-4">
-      <Field label="Email" error={err.email}><input className={cls('inp',err.email&&'inp-err')} type="email" value={form.email} onChange={e=>setForm(f=>({...f,email:e.target.value}))}/></Field>
-      <Field label="Reset code" error={err.code}><input className={cls('inp font-mono tracking-widest',err.code&&'inp-err')} value={form.code} onChange={e=>setForm(f=>({...f,code:e.target.value}))} placeholder="000000" maxLength={6}/></Field>
-      <Field label="New password" error={err.password}><input className={cls('inp',err.password&&'inp-err')} type="password" value={form.password} onChange={e=>setForm(f=>({...f,password:e.target.value}))}/></Field>
-      <Field label="Confirm new password" error={err.confirm}><input className={cls('inp',err.confirm&&'inp-err')} type="password" value={form.confirm} onChange={e=>setForm(f=>({...f,confirm:e.target.value}))}/></Field>
-      <Btn variant="p" size="lg" icon="key" className="w-full" loading={busy} type="submit">Update password</Btn>
-    </form>
+  const{nav}=useApp();
+  return <AuthFrame title="Password reset" sub="Use the link sent to your email inbox to set a new password.">
+    <Btn variant="p" size="lg" icon="login" className="w-full" onClick={()=>nav('/login')}>Back to sign in</Btn>
   </AuthFrame>;
 }
 </script>
@@ -3818,11 +4461,11 @@ function LandingPage(){
     {icon:'wifiOff',color:'lime',title:'Offline-First Library',body:'17 real topics, 102 real questions, worked examples and common mistakes — everything works before any API key exists.'},
   ];
   const FAQ=[
-    {q:'Is my data really synced across devices?',a:'With Supabase connected, every row lives in Postgres with Row Level Security, and Realtime pushes changes to your other devices in about a second. This single-file build demonstrates the same live sync across tabs on the local vault, and Settings can link it to your Supabase project.'},
-    {q:'Is the AI free?',a:'Yes — Gemini\u2019s free tier via aistudio.google.com gives you a key with a generous quota, no card required. The key lives only on the FastAPI backend, never in frontend code. Without it, the labeled local engine keeps everything working.'},
-    {q:'What happens when the backend is down?',a:'Nothing breaks. Quizzes, deadlines, mind maps, documents, progress and analytics run on-device; AI features fall back to the 17-topic local library and clearly say "Local engine". Offline writes queue and flush on reconnect.'},
+    {q:'Is my data really synced across devices?',a:'Yes. Signed-in accounts sync every subject, deadline, document, quiz, and chat in real time via Firebase Firestore and Firebase Authentication across every device you sign into. Demo mode stays strictly local in your browser.'},
+    {q:'How does the AI work?',a:'In Demo mode, real AI is off and only the 17-topic offline library is used. When you create or sign into an account, you enter your own Gemini API key (or any custom HTTPS provider in Settings) to use real AI for learning.'},
+    {q:'What happens when the backend is down?',a:'Nothing breaks. Quizzes, deadlines, mind maps, documents, progress and analytics run on-device; offline writes queue and flush automatically when you reconnect.'},
     {q:'Which files can I upload?',a:'PDF, TXT and Markdown up to 10 MB. Text is extracted per page, split into ~900-character chunks with page numbers, and retrieved before answering — with honest refusals when your document doesn\u2019t cover the question.'},
-    {q:'Is my data private?',a:'Every table has RLS policies keyed to auth.uid() = user_id — a second account sees none of your rows. The documents bucket is owner-only; avatars are public-read, owner-write. Sign-out clears caches and channels.'},
+    {q:'Is my data private?',a:'Every Firestore collection is scoped strictly to your authenticated user ID (users/{uid}/...) so no other account can read or write your records. Signing out clears local caches and listeners.'},
   ];
   const loop=[{icon:'bookOpen',label:'Learn',color:'violet',body:'Explanation at your level, key points, worked example, real-world use.'},{icon:'cap',label:'Quiz',color:'cyan',body:'5 questions: MCQ, True/False, short answer — with instant feedback.'},{icon:'wand',label:'Improve',color:'magenta',body:'Wrong answers explained, weak concepts logged, a repair plan generated.'}];
   return <div ref={rootRef} className="landing h-full overflow-y-auto overflow-x-hidden">
@@ -3989,6 +4632,87 @@ function LandingPage(){
 }
 
 /* ================= APP ROOT / ROUTER / PROVIDER ================= */
+function GoogleOnboardingModal(){
+  const{session,afterAuth,signOut,toast}=useApp();
+  const pre=session?.googlePrefill||{};
+  const[form,setForm]=useState({name:pre.name||'',university:'',degree:'BS Computer Science',semester:1,password:'',confirm:'',apiKey:'',useCustomApi:false,providerName:'',providerUrl:''});
+  const[showPwd,setShowPwd]=useState(false);const[showKey,setShowKey]=useState(false);
+  const[err,setErr]=useState({});const[busy,setBusy]=useState(false);const[allowGoogleOnly,setAllowGoogleOnly]=useState(false);
+  const finish=async(setPassword=true)=>{
+    const errs={};
+    if(!form.name.trim())errs.name='Enter your full name.';
+    if(!form.university.trim())errs.university='Enter your university.';
+    if(setPassword){
+      if(!form.password||form.password.length<8)errs.password='Password must be at least 8 characters.';
+      if(form.confirm!==form.password)errs.confirm='Passwords do not match.';
+    }
+    if(form.useCustomApi&&!/^https:\/\/\S+/i.test(form.providerUrl.trim()))errs.providerUrl='Provider URL must start with https://';
+    if(!form.apiKey.trim()||form.apiKey.trim().length<8)errs.apiKey='Enter your API key (we do not provide one).';
+    if(Object.keys(errs).length){setErr(errs);return;}
+    setBusy(true);setErr({});
+    try{
+      const sess=await store.completeGoogleOnboarding({...form,setPassword});
+      afterAuth(sess);
+      toast(setPassword?'Account setup saved! You can sign in with Google or Email & Password.':'Profile & API key saved with Google sign-in.','success');
+    }catch(ex){
+      if(/Enable Email\/Password/i.test(ex.message))setAllowGoogleOnly(true);
+      setErr({submit:ex.message});
+    }
+    setBusy(false);
+  };
+  return <Modal open={true} onClose={()=>{}} title="Complete your Google sign-up" width="max-w-lg" footer={<>
+    <Btn variant="ghost" onClick={signOut} disabled={busy}>Cancel & sign out</Btn>
+    {allowGoogleOnly&&<Btn variant="s" loading={busy} onClick={()=>finish(false)}>Save with Google login only</Btn>}
+    <Btn variant="p" icon="check" loading={busy} onClick={()=>finish(true)}>Save & continue</Btn>
+  </>}>
+    <div className="space-y-4">
+      <div className="rounded-xl border border-line bg-surface2 px-3.5 py-2.5 flex items-center gap-2 text-xs">
+        <Icon name="user" size={14} className="text-mint shrink-0"/>
+        <span className="text-mut">Signed in with Google as</span>
+        <span className="font-semibold truncate">{pre.email||session?.email}</span>
+      </div>
+      <div className="grid sm:grid-cols-2 gap-3">
+        <Field label="Full name" error={err.name}><input className={cls('inp',err.name&&'inp-err')} value={form.name} onChange={e=>setForm(f=>({...f,name:e.target.value}))} placeholder="Ayesha Khan" autoFocus/></Field>
+        <Field label="University" error={err.university}><input className={cls('inp',err.university&&'inp-err')} value={form.university} onChange={e=>setForm(f=>({...f,university:e.target.value}))} placeholder="NED University…"/></Field>
+      </div>
+      <div className="grid sm:grid-cols-2 gap-3">
+        <Field label="Degree"><select className="inp" value={form.degree} onChange={e=>setForm(f=>({...f,degree:e.target.value}))}>
+          {['BS Computer Science','BS Software Engineering','BS Mathematics','BS Physics','BS Electrical Engineering','BBA','Other'].map(d=><option key={d}>{d}</option>)}</select></Field>
+        <Field label="Semester"><div className="flex items-center gap-3">
+          <Btn type="button" variant="s" icon="minus" onClick={()=>setForm(f=>({...f,semester:clamp(f.semester-1,1,12)}))} aria-label="Decrease"/>
+          <span className="font-display font-bold text-xl w-8 text-center">{form.semester}</span>
+          <Btn type="button" variant="s" icon="plus" onClick={()=>setForm(f=>({...f,semester:clamp(f.semester+1,1,12)}))} aria-label="Increase"/></div></Field>
+      </div>
+      <div className="grid sm:grid-cols-2 gap-3">
+        <Field label="Set password for email login" error={err.password} hint="Google sign-in stays active too.">
+          <div className="relative">
+            <input className={cls('inp !pr-10',err.password&&'inp-err')} type={showPwd?'text':'password'} value={form.password} onChange={e=>setForm(f=>({...f,password:e.target.value}))} placeholder="8+ characters"/>
+            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowPwd(s=>!s)} aria-label="Toggle password visibility"><Icon name={showPwd?'eyeOff':'eye'} size={15}/></button>
+          </div>
+        </Field>
+        <Field label="Confirm password" error={err.confirm}><input className={cls('inp',err.confirm&&'inp-err')} type="password" value={form.confirm} onChange={e=>setForm(f=>({...f,confirm:e.target.value}))} placeholder="Repeat password"/></Field>
+      </div>
+      <div className="rounded-xl border border-line bg-surface2 p-3.5 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold flex items-center gap-1.5"><Icon name="key" size={13} className="text-violet"/>{form.useCustomApi?'Custom API Provider':'Gemini API Key (Default)'}</span>
+          <button type="button" className="text-[11px] font-semibold text-violet hover:underline" onClick={()=>setForm(f=>({...f,useCustomApi:!f.useCustomApi}))}>{form.useCustomApi?'Use default Gemini':'Use custom URL'}</button>
+        </div>
+        {form.useCustomApi&&<div className="grid sm:grid-cols-2 gap-2.5">
+          <Field label="Provider name"><input className="inp" value={form.providerName} onChange={e=>setForm(f=>({...f,providerName:e.target.value}))} placeholder="OpenAI / Groq / Custom"/></Field>
+          <Field label="Provider URL" error={err.providerUrl}><input className={cls('inp',err.providerUrl&&'inp-err')} value={form.providerUrl} onChange={e=>setForm(f=>({...f,providerUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
+        </div>}
+        <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key (default Gemini style: AQ.Ab8RN6...).">
+          <div className="relative">
+            <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
+            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
+          </div>
+        </Field>
+      </div>
+      {err.submit&&<p className="text-xs font-medium" style={{color:'var(--coral-t)'}}>{err.submit}</p>}
+    </div>
+  </Modal>;
+}
+
 function parseHash(){const h=(location.hash||'#/').slice(1);const[path]=h.split('?');return{path:path||'/',full:h};}
 function App(){
   const[route,setRoute]=useState(parseHash);
@@ -4021,12 +4745,15 @@ function App(){
     setSettingsTick(t=>t+1);},[]);
   const toggleTheme=useCallback(()=>{const order=['dark','light','system'];const cur=(store.list('user_settings')[0]||DEFAULT_SETTINGS).theme;
     updateSettings({theme:order[(order.indexOf(cur)+1)%3]});},[updateSettings]);
-  const afterAuth=useCallback((sess)=>{setSession(sess);nav('/app/dashboard');},[nav]);
+  const afterAuth=useCallback((sess)=>{setSession(sess);if(!sess?.requiresVerification&&!sess?.requiresGoogleOnboarding)nav('/app/dashboard');},[nav]);
   const signOut=useCallback(async()=>{TTS.stop();await store.signOut();setSession(null);setIntent(null);nav('/landing');toast('Signed out — caches and channels cleared.','info');},[nav,toast]);
   const clearIntent=useCallback(()=>setIntent(null),[]);
   useEffect(()=>{if(!booted)return;
+    if(session?.requiresGoogleOnboarding)return;
+    if(session?.requiresVerification){if(route.path!=='/verify')nav('/verify');return;}
+    if(route.path==='/verify'&&!session){nav('/login');return;}
     if(route.path.startsWith('/app')&&!session)nav('/login');
-    if((route.path==='/login'||route.path==='/register')&&session)nav('/app/dashboard');
+    if((route.path==='/login'||route.path==='/register'||route.path==='/verify')&&session&&!session.requiresVerification)nav('/app/dashboard');
     if(route.path==='/'||route.path==='')nav(session?'/app/dashboard':'/landing');
   },[route.path,session,booted]);
   const ctx={route,nav,session,profile,settings,updateSettings,toggleTheme,toast,intent,clearIntent,afterAuth,signOut};
@@ -4037,18 +4764,36 @@ function App(){
   if(p==='/landing'||p==='/')page=<LandingPage/>;
   else if(p==='/login')page=<LoginPage/>;
   else if(p==='/register')page=<RegisterPage/>;
+  else if(p==='/verify')page=<VerifyPage/>;
   else if(p==='/forgot')page=<ForgotPage/>;
   else if(p==='/reset')page=<ResetPage/>;
-  else if(p.startsWith('/app')&&session){
+  else if(p.startsWith('/app')&&session&&!session.requiresVerification&&!session.requiresGoogleOnboarding){
     const sub=p.replace('/app/','');
     const PAGES={dashboard:DashboardPage,subjects:SubjectsPage,deadlines:DeadlinesPage,assistant:AssistantPage,documents:DocumentsPage,learn:LearnPage,detective:DetectivePage,mindmaps:MindMapsPage,voice:VoicePage,progress:ProgressPage,analytics:AnalyticsPage,profile:ProfilePage,settings:SettingsPage};
     const Comp=PAGES[sub];
     page=<Shell>{Comp?<Comp/>:<div className="card"><Empty icon="search" title="Page not found" body={'No page at "'+sub+'".'} cta="Back to dashboard" onCta={()=>nav('/app/dashboard')}/></div>}</Shell>;
   }
   else page=<LandingPage/>;
-  return <Ctx.Provider value={ctx}>{page}<ToastHost toasts={toasts} dismiss={dismiss}/></Ctx.Provider>;
+  return <Ctx.Provider value={ctx}>{page}{session?.requiresGoogleOnboarding&&<GoogleOnboardingModal/>}<ToastHost toasts={toasts} dismiss={dismiss}/></Ctx.Provider>;
 }
-ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+class ErrorBoundary extends React.Component{
+  constructor(props){super(props);this.state={error:null};}
+  static getDerivedStateFromError(error){return{error};}
+  render(){
+    if(this.state.error){
+      return <div className="h-full flex items-center justify-center p-6 bg-bg text-ink">
+        <div className="card max-w-md w-full p-6 text-center space-y-4">
+          <div className="w-12 h-12 rounded-2xl bg-coral/15 text-coral flex items-center justify-center mx-auto"><Icon name="warn" size={24}/></div>
+          <h2 className="font-display font-bold text-xl">Something went wrong</h2>
+          <p className="text-xs text-mut break-words">{this.state.error.message||'Unexpected application error.'}</p>
+          <Btn variant="p" icon="refresh" onClick={()=>location.reload()}>Reload workspace</Btn>
+        </div>
+      </div>;
+    }
+    return this.props.children;
+  }
+}
+ReactDOM.createRoot(document.getElementById('root')).render(<ErrorBoundary><App/></ErrorBoundary>);
 </script>
 </body>
 </html>

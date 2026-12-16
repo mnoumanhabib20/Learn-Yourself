@@ -1,0 +1,317 @@
+import express from 'express';
+import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+const ENTRY_HTML = path.join(__dirname, 'Qwen_html_20261214_p8fhtl3rt.html');
+const FIREBASE_CONFIG_PATH = path.join(__dirname, 'firebase-applet-config.json');
+
+const firebaseConfig = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'));
+
+app.use(express.json({ limit: '128kb' }));
+
+// Cached Google x509 public certs for Firebase ID token verification
+let certCache = { certs: null, expiresAt: 0 };
+async function getGoogleCerts() {
+  if (certCache.certs && Date.now() < certCache.expiresAt) return certCache.certs;
+  const res = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+  if (!res.ok) throw new Error('Unable to fetch Firebase public keys');
+  const cc = res.headers.get('cache-control') || '';
+  const match = cc.match(/max-age=(\d+)/);
+  const maxAgeMs = match ? Number(match[1]) * 1000 : 3600_000;
+  const certs = await res.json();
+  certCache = { certs, expiresAt: Date.now() + maxAgeMs };
+  return certs;
+}
+
+function b64urlDecode(str) {
+  const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
+  return Buffer.from(str.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64');
+}
+
+async function verifyFirebaseIdToken(token) {
+  if (!token || typeof token !== 'string') throw new Error('Missing auth token');
+  const parts = token.split('.');
+  if (parts.length !== 3) throw new Error('Malformed token');
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(b64urlDecode(headerB64).toString('utf8'));
+  const payload = JSON.parse(b64urlDecode(payloadB64).toString('utf8'));
+  if (header.alg !== 'RS256' || !header.kid) throw new Error('Invalid token algorithm');
+  const certs = await getGoogleCerts();
+  const cert = certs[header.kid];
+  if (!cert) throw new Error('Unknown signing key');
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  if (!verifier.verify(cert, b64urlDecode(sigB64))) throw new Error('Invalid token signature');
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== firebaseConfig.projectId) throw new Error('Token audience mismatch');
+  if (payload.iss !== `https://securetoken.google.com/${firebaseConfig.projectId}`) throw new Error('Token issuer mismatch');
+  if (!payload.sub || typeof payload.sub !== 'string') throw new Error('Invalid token subject');
+  if (typeof payload.exp !== 'number' || payload.exp <= nowSec) throw new Error('Token expired');
+  return payload;
+}
+
+async function requireFirebaseAuth(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization || '';
+    if (!authHeader.startsWith('Bearer ')) {
+      return res.status(401).json({ error: 'Authentication required' });
+    }
+    const token = authHeader.slice(7).trim();
+    req.firebaseUser = await verifyFirebaseIdToken(token);
+    return next();
+  } catch (err) {
+    return res.status(401).json({ error: 'Invalid or expired session' });
+  }
+}
+
+function isPrivateOrReservedIp(ip) {
+  const lower = String(ip || '').toLowerCase();
+  if (lower.startsWith('::ffff:')) {
+    return isPrivateOrReservedIp(lower.slice(7));
+  }
+  const kind = net.isIP(lower);
+  if (kind === 4) {
+    const parts = lower.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (kind === 6) {
+    if (lower === '::' || lower === '::1') return true;
+    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('ff')) return true;
+    return false;
+  }
+  return true;
+}
+
+async function assertSafeExternalUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('Invalid provider URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Provider URL must start with https://');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Provider URL cannot embed credentials.');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Local or internal provider URLs are not allowed.');
+  }
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) throw new Error('Private or reserved IP addresses are not allowed.');
+    return parsed;
+  }
+  let records;
+  try {
+    records = await dns.lookup(host, { all: true });
+  } catch {
+    throw new Error('Could not resolve provider hostname.');
+  }
+  if (!records || !records.length || records.some((r) => isPrivateOrReservedIp(r.address))) {
+    throw new Error('Provider host resolves to a restricted address.');
+  }
+  return parsed;
+}
+
+app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
+  const body = req.body || {};
+  const provider = body.provider || {};
+  const apiKey = typeof provider.apiKey === 'string' ? provider.apiKey.trim() : '';
+  if (!apiKey || apiKey.length < 8 || apiKey.length > 512) {
+    return res.status(400).json({ error: 'A valid API key is required in your settings.', code: 'ai-key-missing' });
+  }
+
+  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-12) : [];
+  if (!rawMessages.length) {
+    return res.status(400).json({ error: 'At least one message is required.' });
+  }
+  const cleanMessages = rawMessages
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }));
+  if (!cleanMessages.length) {
+    return res.status(400).json({ error: 'Messages cannot be empty.' });
+  }
+
+  const level = typeof body.level === 'string' ? body.level.slice(0, 32) : 'Intermediate';
+  const chunks = Array.isArray(body.context_chunks) ? body.context_chunks.slice(0, 6) : [];
+  const docContext = chunks.length
+    ? `\n\nAttached document excerpts (cite page numbers as p.N when referencing):\n` +
+      chunks.map((c) => `[p.${Number(c.page) || 1}] ${String(c.content || '').slice(0, 1200)}`).join('\n---\n')
+    : '';
+
+  const systemInstruction =
+    `You are LearnYourself AI Study Assistant. Explain concepts clearly at the ${level} level with concrete examples, key takeaways, and common pitfalls.` +
+    (docContext ? ' Ground answers in the attached excerpts and cite page numbers where relevant.' : '') +
+    docContext;
+
+  const pType = String(provider.type || 'gemini');
+  const model = typeof provider.model === 'string' && provider.model.trim()
+    ? provider.model.trim().slice(0, 120)
+    : (pType === 'gemini' ? 'gemini-4-hydrogen' : pType === 'anthropic' ? 'claude-3-5-sonnet-latest' : 'gpt-4o-mini');
+
+  try {
+    if (pType === 'gemini') {
+      let baseUrl;
+      if (provider.baseUrl && String(provider.baseUrl).trim()) {
+        const parsed = await assertSafeExternalUrl(provider.baseUrl);
+        if (parsed.hostname.toLowerCase() !== 'generativelanguage.googleapis.com') {
+          baseUrl = parsed.origin + parsed.pathname.replace(/\/$/, '');
+        }
+      }
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          ...(baseUrl ? { baseUrl } : {}),
+          headers: { 'User-Agent': 'aistudio-build' },
+        },
+      });
+      const input = cleanMessages.length === 1
+        ? cleanMessages[0].content
+        : cleanMessages.map((m) => ({
+            type: m.role === 'assistant' ? 'model_output' : 'user_input',
+            content: [{ type: 'text', text: m.content }],
+          }));
+      const interaction = await ai.interactions.create({
+        model,
+        input,
+        system_instruction: systemInstruction,
+        store: false,
+      });
+      const reply = (interaction.output_text || '').trim();
+      if (!reply) {
+        return res.status(502).json({ error: 'Gemini returned an empty response.' });
+      }
+      return res.json({ reply, citations: [], follow_ups: [], model });
+    }
+
+    if (pType === 'anthropic') {
+      const targetUrl = provider.baseUrl && String(provider.baseUrl).trim()
+        ? await assertSafeExternalUrl(provider.baseUrl)
+        : new URL('https://api.anthropic.com/v1/messages');
+      let finalHref = targetUrl.href;
+      if (!/\/messages\/?$/.test(targetUrl.pathname)) {
+        finalHref = `${targetUrl.origin}${targetUrl.pathname.replace(/\/$/, '')}/messages`;
+      }
+      const upstream = await fetch(finalHref, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(25000),
+        headers: {
+          'Content-Type': 'application/json',
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+        },
+        body: JSON.stringify({
+          model,
+          max_tokens: 1200,
+          system: systemInstruction,
+          messages: cleanMessages,
+        }),
+      });
+      const rawText = await upstream.text();
+      let data = {};
+      try { data = JSON.parse(rawText); } catch {}
+      if (!upstream.ok) {
+        const msg = data?.error?.message || `Provider returned HTTP ${upstream.status}`;
+        return res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({ error: msg });
+      }
+      const reply = Array.isArray(data.content)
+        ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim()
+        : '';
+      return res.json({ reply: reply || 'No response text returned.', citations: [], follow_ups: [], model });
+    }
+
+    // Default custom provider: OpenAI-compatible chat completions endpoint
+    const rawBase = String(provider.baseUrl || '').trim();
+    if (!rawBase) {
+      return res.status(400).json({ error: 'Custom provider URL is required.' });
+    }
+    const parsed = await assertSafeExternalUrl(rawBase);
+    let finalHref = parsed.href;
+    if (!/\/(chat\/completions|completions|responses)\/?$/i.test(parsed.pathname)) {
+      finalHref = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}/chat/completions`;
+    }
+    const upstream = await fetch(finalHref, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(25000),
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages: [{ role: 'system', content: systemInstruction }, ...cleanMessages],
+        temperature: 0.4,
+      }),
+    });
+    const rawText = await upstream.text();
+    let data = {};
+    try { data = JSON.parse(rawText); } catch {}
+    if (!upstream.ok) {
+      const msg = data?.error?.message || data?.message || `Provider returned HTTP ${upstream.status}`;
+      return res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).json({ error: msg });
+    }
+    const msgContent = data?.choices?.[0]?.message?.content;
+    const reply = Array.isArray(msgContent)
+      ? msgContent.map((p) => p?.text || '').join('\n').trim()
+      : String(msgContent || data?.output_text || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'Custom provider returned an empty response.' });
+    }
+    return res.json({ reply, citations: [], follow_ups: [], model });
+  } catch (err) {
+    const status = err?.status || err?.statusCode;
+    const msg = err?.message || 'AI request failed.';
+    if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
+      return res.status(429).json({ error: msg, code: 'rate-limited' });
+    }
+    if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+      return res.status(status || 400).json({ error: msg, code: 'invalid-key' });
+    }
+    return res.status(400).json({ error: msg });
+  }
+});
+
+app.get('/firebase-applet-config.json', (_req, res) => {
+  res.json(firebaseConfig);
+});
+
+app.get(['/', '/index.html'], (_req, res) => {
+  res.sendFile(ENTRY_HTML);
+});
+
+app.get('*', (req, res) => {
+  if (req.path.startsWith('/api/')) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  return res.sendFile(ENTRY_HTML);
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`LearnYourself server listening on http://${HOST}:${PORT}`);
+});

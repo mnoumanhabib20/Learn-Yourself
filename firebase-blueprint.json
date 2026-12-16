@@ -1,0 +1,438 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Private user account root metadata including verification state.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 320 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "verified": { "type": "boolean" },
+        "provider": { "type": "string", "enum": ["password", "google.com"] },
+        "verifiedAt": { "type": "string", "maxLength": 40 },
+        "profileCompleted": { "type": "boolean" },
+        "hasPassword": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "verified", "provider", "createdAt", "updatedAt"]
+    },
+    "Profile": {
+      "title": "Profile",
+      "description": "Student academic profile synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "university": { "type": "string", "maxLength": 160 },
+        "degree": { "type": "string", "maxLength": 120 },
+        "semester": { "type": "number" },
+        "learning_style": { "type": "string", "enum": ["Visual", "Auditory", "Reading", "Kinesthetic"] },
+        "avatar_url": { "type": "string", "maxLength": 65536 },
+        "demo": { "type": "boolean" },
+        "verified": { "type": "boolean" },
+        "verified_at": { "type": "string", "maxLength": 40 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "name", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "Appearance, sound, voice, and learning preferences.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "theme": { "type": "string", "enum": ["dark", "light", "system"] },
+        "sound": { "type": "boolean" },
+        "volume": { "type": "number" },
+        "level": { "type": "number" },
+        "tts_rate": { "type": "number" },
+        "tts_pitch": { "type": "number" },
+        "reduced_motion": { "type": "boolean" },
+        "demo_banner_hidden": { "type": "boolean" },
+        "cloud": { "type": "object" },
+        "ai_config": { "type": "object" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "theme", "sound", "volume", "level", "tts_rate", "tts_pitch", "reduced_motion", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "Subject": {
+      "title": "Subject",
+      "description": "Course or subject in the student workspace.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "color": { "type": "string", "maxLength": 32 },
+        "icon": { "type": "string", "maxLength": 32 },
+        "position": { "type": "number" },
+        "lib": { "type": "string", "maxLength": 64 },
+        "topics": { "type": "array" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "name", "color", "icon", "position", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "Deadline": {
+      "title": "Deadline",
+      "description": "Assignment, exam, or study task with due date.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "due_at": { "type": "string", "maxLength": 40 },
+        "priority": { "type": "string", "enum": ["low", "medium", "high"] },
+        "status": { "type": "string", "enum": ["todo", "doing", "done"] },
+        "position": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "title", "due_at", "priority", "status", "position", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "Document": {
+      "title": "Document",
+      "description": "Uploaded study document metadata.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "kind": { "type": "string", "maxLength": 24 },
+        "size_bytes": { "type": "number" },
+        "page_count": { "type": "number" },
+        "storage_path": { "type": "string", "maxLength": 512 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "name", "kind", "size_bytes", "page_count", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "DocumentChunk": {
+      "title": "DocumentChunk",
+      "description": "Text chunk extracted from a study document with page citation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "document_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "page": { "type": "number" },
+        "ord": { "type": "number" },
+        "content": { "type": "string", "maxLength": 5000 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "document_id", "page", "ord", "content", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "Quiz": {
+      "title": "Quiz",
+      "description": "Generated quiz session for a topic.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "topic_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "topic_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "level": { "type": "number" },
+        "source": { "type": "string", "maxLength": 32 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "topic_id", "topic_name", "level", "source", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "QuizQuestion": {
+      "title": "QuizQuestion",
+      "description": "Individual question in a quiz.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quiz_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ord": { "type": "number" },
+        "type": { "type": "string", "enum": ["mcq", "tf", "sa"] },
+        "question": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "options": { "type": "array" },
+        "answer": { "type": "string", "maxLength": 1000 },
+        "explanation": { "type": "string", "maxLength": 2000 },
+        "concept": { "type": "string", "maxLength": 200 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "quiz_id", "ord", "type", "question", "answer", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "QuizAttempt": {
+      "title": "QuizAttempt",
+      "description": "Completed quiz score and duration record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "quiz_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "topic_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "topic_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "score": { "type": "number" },
+        "correct_count": { "type": "number" },
+        "total": { "type": "number" },
+        "duration_s": { "type": "number" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "quiz_id", "topic_id", "topic_name", "score", "correct_count", "total", "duration_s", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "QuizAnswer": {
+      "title": "QuizAnswer",
+      "description": "Student response to a single quiz question.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "attempt_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "question_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "answer": { "type": "string", "maxLength": 2000 },
+        "correct": { "type": "boolean" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "attempt_id", "question_id", "answer", "correct", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "LearningProgress": {
+      "title": "LearningProgress",
+      "description": "Weighted mastery score and trend for a topic.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "topic_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "topic_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "score": { "type": "number" },
+        "band": { "type": "string", "enum": ["Strong", "Moderate", "Weak"] },
+        "attempts": { "type": "number" },
+        "trend": { "type": "array" },
+        "last_attempt_at": { "type": "string", "maxLength": 40 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "topic_id", "topic_name", "score", "band", "attempts", "trend", "last_attempt_at", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "MindMap": {
+      "title": "MindMap",
+      "description": "Interactive node-and-edge concept mind map.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "topic_id": { "type": "string", "maxLength": 128 },
+        "nodes": { "type": "array" },
+        "settings": { "type": "object" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "name", "nodes", "settings", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "ChatConversation": {
+      "title": "ChatConversation",
+      "description": "Study assistant conversation thread.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "level": { "type": "number" },
+        "document_id": { "type": "string", "maxLength": 128 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "title", "level", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Message in a study assistant conversation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "conversation_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "maxLength": 16000 },
+        "source": { "type": "string", "maxLength": 32 },
+        "citations": { "type": "array" },
+        "follow_ups": { "type": "array" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "conversation_id", "role", "content", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "StudyActivity": {
+      "title": "StudyActivity",
+      "description": "Daily study log entry for streaks and analytics.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "maxLength": 32 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "minutes": { "type": "number" },
+        "day": { "type": "string", "maxLength": 16 },
+        "meta": { "type": "object" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "type", "title", "minutes", "day", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "Mistake": {
+      "title": "Mistake",
+      "description": "Logged mistake from quizzes or mistake detective.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "maxLength": 32 },
+        "topic_id": { "type": "string", "maxLength": 128 },
+        "topic_name": { "type": "string", "maxLength": 200 },
+        "subject_id": { "type": "string", "maxLength": 128 },
+        "question": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "given_answer": { "type": "string", "maxLength": 1000 },
+        "correct_answer": { "type": "string", "maxLength": 1000 },
+        "concept": { "type": "string", "maxLength": 200 },
+        "resolved": { "type": "boolean" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "source", "question", "given_answer", "correct_answer", "resolved", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "SavedView": {
+      "title": "SavedView",
+      "description": "Saved filter/sort view for subjects or deadlines.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "page": { "type": "string", "enum": ["subjects", "deadlines"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "config": { "type": "object" },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "page", "name", "config", "created_at", "updated_at", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "User account root document storing verification state."
+    },
+    "/users/{userId}/profiles/{docId}": {
+      "schema": { "$ref": "#/entities/Profile" },
+      "description": "Student profile rows owned by userId."
+    },
+    "/users/{userId}/user_settings/{docId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "User preferences synced across devices."
+    },
+    "/users/{userId}/subjects/{docId}": {
+      "schema": { "$ref": "#/entities/Subject" },
+      "description": "Student subjects owned by userId."
+    },
+    "/users/{userId}/deadlines/{docId}": {
+      "schema": { "$ref": "#/entities/Deadline" },
+      "description": "Student deadlines owned by userId."
+    },
+    "/users/{userId}/documents/{docId}": {
+      "schema": { "$ref": "#/entities/Document" },
+      "description": "Uploaded study documents metadata owned by userId."
+    },
+    "/users/{userId}/document_chunks/{docId}": {
+      "schema": { "$ref": "#/entities/DocumentChunk" },
+      "description": "Document text chunks owned by userId."
+    },
+    "/users/{userId}/quizzes/{docId}": {
+      "schema": { "$ref": "#/entities/Quiz" },
+      "description": "Quiz sessions owned by userId."
+    },
+    "/users/{userId}/quiz_questions/{docId}": {
+      "schema": { "$ref": "#/entities/QuizQuestion" },
+      "description": "Quiz questions owned by userId."
+    },
+    "/users/{userId}/quiz_attempts/{docId}": {
+      "schema": { "$ref": "#/entities/QuizAttempt" },
+      "description": "Quiz attempts owned by userId."
+    },
+    "/users/{userId}/quiz_answers/{docId}": {
+      "schema": { "$ref": "#/entities/QuizAnswer" },
+      "description": "Quiz answers owned by userId."
+    },
+    "/users/{userId}/learning_progress/{docId}": {
+      "schema": { "$ref": "#/entities/LearningProgress" },
+      "description": "Topic mastery progress owned by userId."
+    },
+    "/users/{userId}/mind_maps/{docId}": {
+      "schema": { "$ref": "#/entities/MindMap" },
+      "description": "Saved mind maps owned by userId."
+    },
+    "/users/{userId}/chat_conversations/{docId}": {
+      "schema": { "$ref": "#/entities/ChatConversation" },
+      "description": "Study assistant conversations owned by userId."
+    },
+    "/users/{userId}/chat_messages/{docId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Study assistant messages owned by userId."
+    },
+    "/users/{userId}/study_activity/{docId}": {
+      "schema": { "$ref": "#/entities/StudyActivity" },
+      "description": "Study activity logs owned by userId."
+    },
+    "/users/{userId}/mistakes/{docId}": {
+      "schema": { "$ref": "#/entities/Mistake" },
+      "description": "Mistake log entries owned by userId."
+    },
+    "/users/{userId}/saved_views/{docId}": {
+      "schema": { "$ref": "#/entities/SavedView" },
+      "description": "Saved filter views owned by userId."
+    }
+  }
+}
