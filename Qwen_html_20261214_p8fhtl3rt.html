@@ -1,11 +1,11 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="UTF-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
 <title>LearnYourself — Your Intelligent Academic Workspace</title>
 <meta name="description" content="Organize deadlines, understand hard topics, take quizzes, find your mistakes, and track mastery."/>
-<meta name="theme-color" content="#0A0D1C"/>
+<meta name="theme-color" content="#F4F5FC"/>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237C5CFF'/%3E%3Cpath d='M16 6l2.6 6.4L25 15l-6.4 2.6L16 24l-2.6-6.4L7 15l6.4-2.6z' fill='%2322D3EE'/%3E%3C/svg%3E"/>
 <link rel="preconnect" href="https://fonts.googleapis.com"/><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
@@ -76,7 +76,19 @@ input[type=range]::-webkit-slider-thumb:hover{transform:scale(1.2);}
 input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:#fff;border:3px solid #7C5CFF;}
 .kbd{font-family:"JetBrains Mono",monospace;font-size:.65rem;border:1px solid var(--line2);border-bottom-width:2px;border-radius:.35rem;padding:.1rem .35rem;color:var(--muted);background:var(--surface2);}
 .grad-text{background:linear-gradient(100deg,#A18BFF 0%,#22D3EE 50%,#E670F5 100%);-webkit-background-clip:text;background-clip:text;color:transparent;}
+[data-theme="light"] .grad-text{background:linear-gradient(100deg,#6A48F2 0%,#0891B2 50%,#C026D3 100%);-webkit-background-clip:text;background-clip:text;color:transparent;}
+.landing .grad-text{background:linear-gradient(100deg,#A18BFF 0%,#22D3EE 50%,#E670F5 100%);-webkit-background-clip:text;background-clip:text;color:transparent;}
 .mesh{background:
+  radial-gradient(42% 55% at 18% 22%, rgba(124,92,255,.34) 0%, transparent 70%),
+  radial-gradient(38% 45% at 84% 14%, rgba(34,211,238,.22) 0%, transparent 70%),
+  radial-gradient(46% 52% at 72% 86%, rgba(217,70,239,.22) 0%, transparent 70%),
+  radial-gradient(30% 40% at 30% 85%, rgba(56,189,248,.13) 0%, transparent 70%), var(--bg);}
+[data-theme="light"] .mesh{background:
+  radial-gradient(42% 55% at 18% 22%, rgba(124,92,255,.14) 0%, transparent 70%),
+  radial-gradient(38% 45% at 84% 14%, rgba(34,211,238,.12) 0%, transparent 70%),
+  radial-gradient(46% 52% at 72% 86%, rgba(217,70,239,.10) 0%, transparent 70%),
+  radial-gradient(30% 40% at 30% 85%, rgba(56,189,248,.08) 0%, transparent 70%), var(--bg);}
+.landing .mesh, .landing.mesh{background:
   radial-gradient(42% 55% at 18% 22%, rgba(124,92,255,.34) 0%, transparent 70%),
   radial-gradient(38% 45% at 84% 14%, rgba(34,211,238,.22) 0%, transparent 70%),
   radial-gradient(46% 52% at 72% 86%, rgba(217,70,239,.22) 0%, transparent 70%),
@@ -139,13 +151,13 @@ pre.code{font-family:"JetBrains Mono",monospace;font-size:.78rem;line-height:1.6
 </head>
 <body>
 <div id="root">
-  <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#0A0D1C;color:#E9EBFA;font-family:'Space Grotesk',sans-serif;gap:18px;">
+  <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#F4F5FC;color:#161A2E;font-family:'Space Grotesk',sans-serif;gap:18px;">
     <svg width="52" height="52" viewBox="0 0 32 32" style="animation:floaty 2s ease-in-out infinite"><rect width="32" height="32" rx="8" fill="#7C5CFF"/><path d="M16 6l2.6 6.4L25 15l-6.4 2.6L16 24l-2.6-6.4L7 15l6.4-2.6z" fill="#22D3EE"/></svg>
     <div style="font-size:20px;font-weight:600;">LearnYourself</div>
-    <div style="font-size:12px;color:#9BA3C7;font-family:Inter,sans-serif;">Warming up your workspace…</div>
+    <div style="font-size:12px;color:#5A6180;font-family:Inter,sans-serif;">Warming up your workspace…</div>
   </div>
 </div>
-<noscript><div style="padding:40px;color:#E9EBFA;font-family:sans-serif;">LearnYourself needs JavaScript to run.</div></noscript>
+<noscript><div style="padding:40px;color:#161A2E;font-family:sans-serif;">LearnYourself needs JavaScript to run.</div></noscript>
 
 <script type="text/babel" data-presets="react">
 const {useState,useEffect,useMemo,useRef,useCallback,useContext,createContext,useId} = React;
@@ -981,8 +993,9 @@ const FB=(()=>{
 
 /* ================= STORE (local vault engine + Firebase Firestore Realtime sync) ================= */
 const TABLES=['profiles','user_settings','subjects','deadlines','documents','document_chunks','quizzes','quiz_questions','quiz_attempts','quiz_answers','learning_progress','mind_maps','chat_conversations','chat_messages','study_activity','mistakes','saved_views'];
+const CLOUD_TABLES=TABLES.filter(t=>t!=='user_settings');
 const DEFAULT_AI_CONFIG={activeId:'gemini-default',providers:[{id:'gemini-default',name:'Google Gemini (Default)',type:'gemini',baseUrl:'https://generativelanguage.googleapis.com',model:'gemini-4-hydrogen',apiKey:''}]};
-const DEFAULT_SETTINGS={theme:'dark',sound:true,volume:0.7,level:1,tts_rate:1,tts_pitch:1,reduced_motion:false,demo_banner_hidden:false,cloud:null,ai_config:DEFAULT_AI_CONFIG};
+const DEFAULT_SETTINGS={theme:'light',sound:true,volume:0.7,level:1,tts_rate:1,tts_pitch:1,reduced_motion:false,demo_banner_hidden:false,cloud:null,ai_config:DEFAULT_AI_CONFIG};
 function buildSignupAiConfig(data){
   const key=String(data?.apiKey||'').trim();
   const useCustom=!!data?.useCustomApi&&!!String(data?.providerUrl||'').trim();
@@ -999,6 +1012,20 @@ function buildSignupAiConfig(data){
   return{
     activeId:'gemini-default',
     providers:[{id:'gemini-default',name:'Google Gemini (Default)',type:'gemini',baseUrl:'https://generativelanguage.googleapis.com',model:String(data?.providerModel||'gemini-4-hydrogen').trim(),apiKey:key}]
+  };
+}
+function stripSecretsFromAiConfig(aiCfg){
+  const base=aiCfg&&Array.isArray(aiCfg.providers)?aiCfg:DEFAULT_AI_CONFIG;
+  return{
+    activeId:base.activeId||'gemini-default',
+    providers:base.providers.map(p=>({
+      id:p.id||('custom-'+uuid().slice(0,8)),
+      name:String(p.name||''),
+      type:String(p.type||'gemini'),
+      baseUrl:String(p.baseUrl||''),
+      model:String(p.model||''),
+      apiKey:''
+    }))
   };
 }
 const TABLE_ALLOWED_KEYS={
@@ -1022,7 +1049,7 @@ const TABLE_ALLOWED_KEYS={
 };
 const store=(()=>{
   let cache={},uid=null,engine='local',ready=false,unsubs=[],authUser=null,pendingVerify=null;
-  const subs=new Map();let outbox=[];let online=navigator.onLine;let lastSync=null;
+  const subs=new Map();const sessionApiKeys=new Map();let outbox=[];let online=navigator.onLine;let lastSync=null;
   const emit=(t)=>{(subs.get(t)||[]).forEach(fn=>fn());(subs.get('*')||[]).forEach(fn=>fn());};
   const rowKey=(t,id)=>t+':'+id;
   const strip=(r)=>{const{_k,_t,_e,createdAt,updatedAt,...rest}=r;return rest;};
@@ -1039,14 +1066,100 @@ const store=(()=>{
     Object.keys(patch).forEach(k=>{if(allowed.has(k)&&k!=='id'&&k!=='user_id'&&k!=='created_at'&&patch[k]!==undefined)out[k]=patch[k];});
     return out;
   }
+  function resolveActiveUid(fallbackUid){
+    return FB.auth?.currentUser?.uid||fallbackUid||uid||'';
+  }
+  function cacheProviderKeys(u,aiCfg){
+    if(!u||!aiCfg||!Array.isArray(aiCfg.providers))return;
+    aiCfg.providers.forEach(p=>{
+      if(p&&p.id&&typeof p.apiKey==='string'){
+        const k=u+':'+p.id;
+        if(p.apiKey.trim())sessionApiKeys.set(k,p.apiKey.trim());
+        else sessionApiKeys.delete(k);
+      }
+    });
+  }
+  function hydrateSecretsInAiConfig(u,aiCfg){
+    const base=stripSecretsFromAiConfig(aiCfg);
+    return{
+      ...base,
+      providers:base.providers.map(p=>({...p,apiKey:(u&&sessionApiKeys.get(u+':'+p.id))||''}))
+    };
+  }
+  function safeDefaultUserSettings(u){
+    const{cloud,...baseSettings}=DEFAULT_SETTINGS;
+    return{
+      id:u,
+      user_id:u,
+      ...baseSettings,
+      cloud:{provider:'firebase'},
+      ai_config:hydrateSecretsInAiConfig(u,DEFAULT_AI_CONFIG),
+      created_at:nowISO(),
+      updated_at:nowISO()
+    };
+  }
+  function readLocalUserSettings(u){
+    const targetUid=resolveActiveUid(u);
+    const defaults=safeDefaultUserSettings(targetUid||'local');
+    if(!targetUid)return defaults;
+    try{
+      const raw=localStorage.getItem('user_settings_'+targetUid);
+      if(!raw)return defaults;
+      const parsed=JSON.parse(raw);
+      if(!parsed||typeof parsed!=='object')return defaults;
+      return{
+        ...defaults,
+        ...sanitizeRow('user_settings',parsed),
+        id:targetUid,
+        user_id:targetUid,
+        ai_config:hydrateSecretsInAiConfig(targetUid,parsed.ai_config||DEFAULT_AI_CONFIG)
+      };
+    }catch(_){
+      return defaults;
+    }
+  }
+  function writeLocalUserSettings(u,patchOrRow){
+    const targetUid=resolveActiveUid(u);
+    if(!targetUid)return safeDefaultUserSettings('local');
+    if(patchOrRow&&patchOrRow.ai_config)cacheProviderKeys(targetUid,patchOrRow.ai_config);
+    const current=readLocalUserSettings(targetUid);
+    const merged=sanitizeRow('user_settings',{
+      ...current,
+      ...(patchOrRow||{}),
+      id:targetUid,
+      user_id:targetUid,
+      created_at:current.created_at||nowISO(),
+      updated_at:nowISO()
+    });
+    const storable={
+      ...merged,
+      ai_config:stripSecretsFromAiConfig(merged.ai_config||DEFAULT_AI_CONFIG)
+    };
+    try{
+      localStorage.setItem('user_settings_'+targetUid,JSON.stringify(storable));
+    }catch(_){}
+    const hydrated={
+      ...storable,
+      ai_config:hydrateSecretsInAiConfig(targetUid,storable.ai_config)
+    };
+    cache.user_settings=[hydrated];
+    return hydrated;
+  }
   async function persistPut(t,rows){
+    if(t==='user_settings'&&engine==='cloud')return;
     await DB.putRows(rows.map(r=>wrap(t,strip(r))));
   }
   async function hydrate(u,e){
     uid=u;engine=e;cache={};
-    const all=await Promise.all(TABLES.map(t=>DB.byTable(t)));
-    TABLES.forEach((t,i)=>{cache[t]=all[i].filter(r=>r.user_id===u&&r._e===(e==='cloud'?'cloud':'local')).map(strip);});
-    outbox=(await DB.kvGet('outbox-'+u))||[];
+    const activeTables=e==='cloud'?CLOUD_TABLES:TABLES;
+    const all=await Promise.all(activeTables.map(t=>DB.byTable(t)));
+    activeTables.forEach((t,i)=>{cache[t]=all[i].filter(r=>r.user_id===u&&r._e===(e==='cloud'?'cloud':'local')).map(strip);});
+    if(e==='cloud'){
+      cache.user_settings=[readLocalUserSettings(u)];
+      outbox=((await DB.kvGet('outbox-'+u))||[]).filter(op=>op&&op.t!=='user_settings');
+    }else{
+      outbox=(await DB.kvGet('outbox-'+u))||[];
+    }
     emit('*');
   }
   function stopListeners(){
@@ -1114,13 +1227,16 @@ const store=(()=>{
   }
   window.addEventListener('online',()=>{online=true;emit('*');flush();});
   window.addEventListener('offline',()=>{online=false;emit('*');});
-  Bus.on(async(msg)=>{if(!uid||!ready)return;if(engine==='local'){const rows=await DB.byTable(msg.t);cache[msg.t]=rows.filter(r=>r.user_id===uid&&r._e==='local').map(strip);emit(msg.t);}});
+  Bus.on(async(msg)=>{if(!uid||!ready)return;
+    if(engine==='local'){const rows=await DB.byTable(msg.t);cache[msg.t]=rows.filter(r=>r.user_id===uid&&r._e==='local').map(strip);emit(msg.t);}
+    else if(engine==='cloud'&&msg.t==='user_settings'){cache.user_settings=[readLocalUserSettings(uid)];emit('user_settings');}
+  });
 
   function subscribeFirestore(u){
     stopListeners();
     const{fsMod}=FB.mods;const db=FB.db;
-    TABLES.forEach(t=>{
-      const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.limit(500));
+    CLOUD_TABLES.forEach(t=>{
+      const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.where('user_id','==',u),fsMod.limit(500));
       const unsub=fsMod.onSnapshot(q,(snap)=>{
         const rows=snap.docs.map(d=>strip({id:d.id,...d.data()}));
         cache[t]=rows;
@@ -1178,23 +1294,16 @@ const store=(()=>{
       };
       try{await fsMod.setDoc(profRef,profRow);}catch(e){FB.handleFirestoreError(e,OperationType.CREATE,`users/${user.uid}/profiles/${user.uid}`);}
     }
-    const setRef=fsMod.doc(db,'users',user.uid,'user_settings',user.uid);
-    let setSnap=null;
-    try{setSnap=await fsMod.getDoc(setRef);}catch(e){FB.handleFirestoreError(e,OperationType.GET,`users/${user.uid}/user_settings/${user.uid}`);}
-    if(!setSnap.exists()){
-      const{cloud,...baseSettings}=DEFAULT_SETTINGS;
-      const setRow={
-        id:user.uid,
-        user_id:user.uid,
-        ...baseSettings,
-        ai_config:extraMeta?.ai_config||DEFAULT_AI_CONFIG,
+    // Store user_settings locally in localStorage keyed by user_settings_${userId} without persisting secret keys
+    let hasLocalSettings=false;
+    try{hasLocalSettings=!!localStorage.getItem('user_settings_'+user.uid);}catch(_){}
+    if(!hasLocalSettings||extraMeta?.ai_config){
+      writeLocalUserSettings(user.uid,{
         cloud:{provider:'firebase'},
-        created_at:nowISO(),
-        updated_at:nowISO(),
-        createdAt:fsMod.serverTimestamp(),
-        updatedAt:fsMod.serverTimestamp()
-      };
-      try{await fsMod.setDoc(setRef,setRow);}catch(e){FB.handleFirestoreError(e,OperationType.CREATE,`users/${user.uid}/user_settings/${user.uid}`);}
+        ...(extraMeta?.ai_config?{ai_config:extraMeta.ai_config}:{})
+      });
+    }else{
+      readLocalUserSettings(user.uid);
     }
     const freshSnap=await fsMod.getDoc(userRef);
     return freshSnap.data();
@@ -1202,17 +1311,18 @@ const store=(()=>{
 
   async function initialFetchAll(u){
     const{fsMod}=FB.mods;const db=FB.db;
-    const results=await Promise.all(TABLES.map(async t=>{
+    const results=await Promise.all(CLOUD_TABLES.map(async t=>{
       try{
-        const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.limit(500));
+        const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.where('user_id','==',u),fsMod.limit(500));
         const snap=await fsMod.getDocs(q);
         return snap.docs.map(d=>strip({id:d.id,...d.data()}));
       }catch(e){
         FB.handleFirestoreError(e,OperationType.LIST,`users/${u}/${t}`);
       }
     }));
-    TABLES.forEach((t,i)=>{cache[t]=results[i]||[];});
-    await Promise.all(TABLES.map(t=>persistPut(t,cache[t])));
+    CLOUD_TABLES.forEach((t,i)=>{cache[t]=results[i]||[];});
+    cache.user_settings=[readLocalUserSettings(u)];
+    await Promise.all(CLOUD_TABLES.map(t=>persistPut(t,cache[t])));
     lastSync=nowISO();
     emit('*');
   }
@@ -1246,7 +1356,16 @@ const store=(()=>{
     get pendingVerify(){return pendingVerify;},setPendingVerify(v){pendingVerify=v;},
     get sb(){return null;},get cloudSession(){return null;},
     sub:(t,fn)=>{if(!subs.has(t))subs.set(t,new Set());subs.get(t).add(fn);return()=>subs.get(t).delete(fn);},
-    list:(t)=>(cache[t]||[]).slice(),
+    list:(t)=>{
+      if(t==='user_settings'&&engine==='cloud'){
+        const curUid=resolveActiveUid(uid);
+        if(!curUid)return[];
+        const row=readLocalUserSettings(curUid);
+        cache.user_settings=[row];
+        return[row];
+      }
+      return(cache[t]||[]).slice();
+    },
     async init(){
       await DB.open();
       await FB.init();
@@ -1422,12 +1541,8 @@ const store=(()=>{
           updated_at:nowISO(),
           updatedAt:fsMod.serverTimestamp()
         });
-        await fsMod.updateDoc(fsMod.doc(db,'users',u.uid,'user_settings',u.uid),{
-          ai_config:aiCfg,
-          updated_at:nowISO(),
-          updatedAt:fsMod.serverTimestamp()
-        });
       }catch(e){FB.handleFirestoreError(e,OperationType.UPDATE,`users/${u.uid}`);}
+      writeLocalUserSettings(u.uid,{cloud:{provider:'firebase'},ai_config:aiCfg});
       return await startFirebaseSession(u);
     },
     async sendFirebaseReset(email){
@@ -1442,11 +1557,17 @@ const store=(()=>{
     async resetPassword(email,code,password){throw new Error('Use the link sent to your email to set a new password.');},
     async signOut(){
       stopListeners();
+      sessionApiKeys.clear();
       try{if(FB.auth&&FB.mods)await FB.mods.authMod.signOut(FB.auth);}catch(_){}
       cache={};uid=null;engine='local';authUser=null;pendingVerify=null;outbox=[];lastSync=null;
       await DB.kvDel('session');emit('*');
     },
     insert(t,data,{silent}={}){
+      if(t==='user_settings'&&engine==='cloud'){
+        const row=writeLocalUserSettings(resolveActiveUid(uid),data);
+        emit('user_settings');Bus.post('user_settings');
+        return row;
+      }
       const row=sanitizeRow(t,{id:data.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...data});
       cache[t]=[...(cache[t]||[]),row];emit(t);
       (async()=>{
@@ -1458,6 +1579,12 @@ const store=(()=>{
       return row;
     },
     insertMany(t,rows,{raw}={}){
+      if(t==='user_settings'&&engine==='cloud'){
+        const latest=rows[rows.length-1];
+        const saved=latest?[writeLocalUserSettings(resolveActiveUid(uid),latest)]:[];
+        emit('user_settings');Bus.post('user_settings');
+        return saved;
+      }
       const full=rows.map(r=>sanitizeRow(t,raw?r:{id:r.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...r}));
       cache[t]=[...(cache[t]||[]),...full];emit(t);
       (async()=>{
@@ -1467,6 +1594,11 @@ const store=(()=>{
       return full;
     },
     update(t,id,patch){
+      if(t==='user_settings'&&engine==='cloud'){
+        const next=writeLocalUserSettings(resolveActiveUid(uid),patch);
+        emit('user_settings');Bus.post('user_settings');
+        return next;
+      }
       const prev=(cache[t]||[]).find(r=>r.id===id);if(!prev)return null;
       const cleanPatch=sanitizePatch(t,patch);
       const next={...prev,...cleanPatch,updated_at:nowISO()};
@@ -1480,6 +1612,12 @@ const store=(()=>{
       return next;
     },
     updateMany(t,patches){
+      if(t==='user_settings'&&engine==='cloud'){
+        const merged=patches.reduce((acc,p)=>({...acc,...sanitizePatch('user_settings',p.patch)}),{});
+        writeLocalUserSettings(resolveActiveUid(uid),merged);
+        emit('user_settings');Bus.post('user_settings');
+        return;
+      }
       const ts=nowISO();
       patches.forEach(({id,patch})=>{
         const prev=(cache[t]||[]).find(r=>r.id===id);
@@ -1493,6 +1631,12 @@ const store=(()=>{
       })().catch(()=>{});
     },
     removeRows(t,ids){
+      if(t==='user_settings'&&engine==='cloud'){
+        try{localStorage.removeItem('user_settings_'+resolveActiveUid(uid));}catch(_){}
+        cache.user_settings=[readLocalUserSettings(resolveActiveUid(uid))];
+        emit('user_settings');
+        return[];
+      }
       const removed=(cache[t]||[]).filter(r=>ids.includes(r.id));
       cache[t]=(cache[t]||[]).filter(r=>!ids.includes(r.id));emit(t);
       (async()=>{
@@ -1502,12 +1646,19 @@ const store=(()=>{
       return removed;
     },
     restore(groups){
-      groups.forEach(({t,rows})=>{cache[t]=[...(cache[t]||[]),...rows.map(r=>sanitizeRow(t,r))];emit(t);});
+      groups.forEach(({t,rows})=>{
+        if(t==='user_settings'&&engine==='cloud'){
+          if(rows[0])writeLocalUserSettings(resolveActiveUid(uid),rows[0]);
+          emit('user_settings');return;
+        }
+        cache[t]=[...(cache[t]||[]),...rows.map(r=>sanitizeRow(t,r))];emit(t);
+      });
       (async()=>{
         if(engine==='cloud'){
-          const ops=groups.flatMap(({t,rows})=>rows.map(r=>({op:'upsert',t,row:sanitizeRow(t,r)})));
+          const cloudGroups=groups.filter(g=>g.t!=='user_settings');
+          const ops=cloudGroups.flatMap(({t,rows})=>rows.map(r=>({op:'upsert',t,row:sanitizeRow(t,r)})));
           await fsBatchWrite(ops);
-          await Promise.all(groups.map(g=>persistPut(g.t,g.rows)));
+          await Promise.all(cloudGroups.map(g=>persistPut(g.t,g.rows)));
         }else{
           await DB.putRows(groups.flatMap(({t,rows})=>rows.map(r=>wrap(t,r))));
           groups.forEach(g=>Bus.post(g.t));
@@ -1595,12 +1746,76 @@ async function createDemoSession(){
   return{uid:id,email};
 }
 
-/* ================= AI BRIDGE (User API Key -> /api/ai/chat proxy; honest local fallback) ================= */
+/* ================= AI BRIDGE (User API Key -> /api/ai/chat proxy with static-host HTTPS fallback) ================= */
 function getActiveAiProvider(){
   const cfg=(store.list('user_settings')[0]||{}).ai_config||DEFAULT_AI_CONFIG;
   const list=Array.isArray(cfg.providers)?cfg.providers:DEFAULT_AI_CONFIG.providers;
   const active=list.find(p=>p.id===cfg.activeId)||list[0];
   return active&&active.apiKey?active:null;
+}
+async function callProviderDirect(provider,body,signal){
+  const apiKey=String(provider.apiKey||'').trim();
+  const pType=String(provider.type||'gemini');
+  const model=String(provider.model||'').trim()||(pType==='gemini'?'gemini-2.5-flash':pType==='anthropic'?'claude-3-5-sonnet-latest':'gpt-4o-mini');
+  const rawMsgs=Array.isArray(body.messages)?body.messages.slice(-12):[];
+  const cleanMsgs=rawMsgs.filter(m=>m&&(m.role==='user'||m.role==='assistant')&&typeof m.content==='string').map(m=>({role:m.role,content:m.content.slice(0,8000)}));
+  const level=typeof body.level==='string'?body.level.slice(0,32):'Intermediate';
+  const chunks=Array.isArray(body.context_chunks)?body.context_chunks.slice(0,6):[];
+  const docCtx=chunks.length?'\n\nAttached document excerpts (cite page numbers as p.N when referencing):\n'+chunks.map(c=>`[p.${Number(c.page)||1}] ${String(c.content||'').slice(0,1200)}`).join('\n---\n'):'';
+  const sys=`You are LearnYourself AI Study Assistant. Explain concepts clearly at the ${level} level with concrete examples, key takeaways, and common pitfalls.${docCtx?' Ground answers in the attached excerpts and cite page numbers where relevant.':''}${docCtx}`;
+  if(pType==='gemini'){
+    const rawBase=String(provider.baseUrl||'https://generativelanguage.googleapis.com').trim().replace(/\/$/,'');
+    if(!/^https:\/\/\S+/i.test(rawBase))throw new Error('Provider URL must start with https://');
+    const url=`${rawBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res=await fetch(url,{
+      method:'POST',
+      signal,
+      headers:{'Content-Type':'application/json','x-goog-api-key':apiKey},
+      body:JSON.stringify({
+        systemInstruction:{parts:[{text:sys}]},
+        contents:cleanMsgs.map(m=>({role:m.role==='assistant'?'model':'user',parts:[{text:m.content}]}))
+      })
+    });
+    const data=await res.json().catch(()=>({}));
+    if(res.status===429)throw new Error('rate-limited');
+    if(!res.ok)throw new Error(data?.error?.message||('provider-'+res.status));
+    const reply=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('\n').trim();
+    if(!reply)throw new Error('Gemini returned an empty response.');
+    return{reply,citations:[],follow_ups:[],model};
+  }
+  if(pType==='anthropic'){
+    const rawBase=String(provider.baseUrl||'https://api.anthropic.com/v1').trim().replace(/\/$/,'');
+    if(!/^https:\/\/\S+/i.test(rawBase))throw new Error('Provider URL must start with https://');
+    const url=/\/messages$/.test(rawBase)?rawBase:`${rawBase}/messages`;
+    const res=await fetch(url,{
+      method:'POST',
+      signal,
+      headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+      body:JSON.stringify({model,max_tokens:1200,system:sys,messages:cleanMsgs})
+    });
+    const data=await res.json().catch(()=>({}));
+    if(res.status===429)throw new Error('rate-limited');
+    if(!res.ok)throw new Error(data?.error?.message||('provider-'+res.status));
+    const reply=(data?.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n').trim();
+    if(!reply)throw new Error('Provider returned an empty response.');
+    return{reply,citations:[],follow_ups:[],model};
+  }
+  const rawBase=String(provider.baseUrl||'').trim().replace(/\/$/,'');
+  if(!/^https:\/\/\S+/i.test(rawBase))throw new Error('Provider URL must start with https://');
+  const url=/\/(chat\/completions|completions|responses)$/i.test(rawBase)?rawBase:`${rawBase}/chat/completions`;
+  const res=await fetch(url,{
+    method:'POST',
+    signal,
+    headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiKey},
+    body:JSON.stringify({model,messages:[{role:'system',content:sys},...cleanMsgs],temperature:0.4})
+  });
+  const data=await res.json().catch(()=>({}));
+  if(res.status===429)throw new Error('rate-limited');
+  if(!res.ok)throw new Error(data?.error?.message||data?.message||('provider-'+res.status));
+  const msgContent=data?.choices?.[0]?.message?.content;
+  const reply=Array.isArray(msgContent)?msgContent.map(p=>p?.text||'').join('\n').trim():String(msgContent||data?.output_text||'').trim();
+  if(!reply)throw new Error('Provider returned an empty response.');
+  return{reply,citations:[],follow_ups:[],model};
 }
 const AI={
   async call(path,body){
@@ -1611,8 +1826,14 @@ const AI={
     const token=await FB.auth.currentUser.getIdToken();
     const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),25000);
     try{
-      const target=path==='/api/ai/chat'?path:'/api/ai/chat';
-      const res=await fetch(target,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({...body,provider}),signal:ctrl.signal});
+      const target=path==='/api/ai/chat'?'.'+path:'./api/ai/chat';
+      let res=null;
+      try{
+        res=await fetch(target,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({...body,provider}),signal:ctrl.signal});
+      }catch(_){res=null;}
+      if(!res||res.status===404||res.status===405){
+        return await callProviderDirect(provider,body,ctrl.signal);
+      }
       const data=await res.json().catch(()=>({}));
       if(res.status===429||data.code==='rate-limited')throw new Error('rate-limited');
       if(data.code==='ai-key-missing')throw new Error('ai-key-missing');
@@ -4054,15 +4275,15 @@ function SettingsPage(){
     }catch(ex){toast(p.name+' test failed: '+ex.message,'error');}
     setTestingId(null);
   };
-  const exportJSON=()=>{const dump={exported_at:nowISO(),tables:Object.fromEntries(TABLES.map(t=>[t,store.list(t)]))};
+  const exportJSON=()=>{const dump={exported_at:nowISO(),tables:Object.fromEntries(TABLES.map(t=>[t,t==='user_settings'?store.list(t).map(r=>({...r,ai_config:stripSecretsFromAiConfig(r.ai_config)})):store.list(t)]))};
     download('learnyourself-workspace.json',JSON.stringify(dump,null,2),'application/json');toast('Workspace exported as JSON.','success');};
   const Section=({icon,title,sub,children,innerRef})=><div ref={innerRef} className="card p-5 sm:p-6 mb-4">
     <div className="flex items-center gap-2.5 mb-1"><span className="w-8 h-8 rounded-xl bg-violet/12 text-violet flex items-center justify-center"><Icon name={icon} size={16}/></span>
       <h3 className="font-display font-semibold">{title}</h3></div>
     {sub&&<p className="text-xs text-mut mb-4 ml-[42px]">{sub}</p>}<div className={sub?'':'mt-4'}>{children}</div></div>;
   return <div className="max-w-3xl">
-    <PageHead title="Settings" sub="Preferences save to your account and follow you across devices"/>
-    <Section icon="sun" title="Appearance" sub="Dark, light, or follow your system — stored in the database, not the browser.">
+    <PageHead title="Settings" sub="Preferences save locally per account; synced study data follows you across devices"/>
+    <Section icon="sun" title="Appearance" sub="Dark, light, or follow your system — stored locally for your account in this browser.">
       <div className="grid grid-cols-3 gap-2 mb-4">
         {[{v:'dark',label:'Dark',icon:'moon',bg:'#0A0D1C',s:'#111527'},{v:'light',label:'Light',icon:'sun',bg:'#F4F5FC',s:'#FFFFFF'},{v:'system',label:'System',icon:'monitor',bg:'linear-gradient(120deg,#0A0D1C 50%,#F4F5FC 50%)',s:'#7C5CFF'}].map(t=>
           <button key={t.v} onClick={()=>updateSettings({theme:t.v})} className={cls('rounded-xl border p-3 transition-all focus-ring',settings.theme===t.v?'border-violet ring-2 ring-violet/30':'border-line hover:border-line2')}>
@@ -4085,7 +4306,7 @@ function SettingsPage(){
         <Slider label="Voice pitch" value={settings.tts_pitch} min={0.5} max={2} step={0.1} onChange={v=>updateSettings({tts_pitch:v})} fmt={v=>v.toFixed(1)}/>
       </div>
     </Section>
-    <Section icon="key" title="AI & Custom API Providers" sub="Use your Gemini API key (default) or add custom API providers with any HTTPS provider URL and key.">
+    <Section icon="key" title="AI & Custom API Providers" sub="Use your Gemini API key (default) or add custom API providers with any HTTPS provider URL and key. Keys stay in memory for this session only and are never saved to browser storage.">
       {store.engine!=='cloud'&&<div className="rounded-xl border p-3.5 mb-4 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.4),background:hexA(PALETTE.amber,0.07)}}>
         <Icon name="info" size={15} className="text-amber shrink-0"/>
         <span className="text-xs flex-1">Working locally in Demo mode — real AI calls are disabled. <b>Sign in to use real AI for learning</b> with your own Gemini or custom provider API key.</span>
@@ -4105,7 +4326,7 @@ function SettingsPage(){
                     {isActive&&<Chip color="mint" className="!text-[10px]"><Icon name="checkCircle" size={10}/>Active</Chip>}
                   </div>
                   <div className="text-[11px] text-mut mt-1 font-mono truncate">{p.baseUrl||'https://generativelanguage.googleapis.com'} · {p.model||'default model'}</div>
-                  <div className="text-[11px] text-mut mt-0.5">{p.apiKey?`API key saved (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'No API key entered yet'}</div>
+                  <div className="text-[11px] text-mut mt-0.5">{p.apiKey?`Active for this session (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'Not set for this session — click Edit to enter your key'}</div>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   {!isActive&&<Btn size="sm" variant="p" onClick={()=>{saveAiCfg({...aiCfg,activeId:p.id});toast(p.name+' set as active AI provider.','success');}}>Use</Btn>}
@@ -4212,9 +4433,9 @@ function SettingsPage(){
 
 /* ================= AUTH PAGES ================= */
 function AuthFrame({children,title,sub,wide}){
-  return <div className="landing h-full overflow-y-auto mesh grain relative">
-    <div className="blob w-[420px] h-[420px]" style={{background:hexA(PALETTE.violet,0.3),top:'-10%',left:'-8%'}}/>
-    <div className="blob w-[360px] h-[360px]" style={{background:hexA(PALETTE.cyan,0.18),bottom:'-10%',right:'-6%',animationDelay:'-7s'}}/>
+  return <div className="h-full overflow-y-auto mesh grain relative bg-bg text-ink">
+    <div className="blob w-[420px] h-[420px]" style={{background:hexA(PALETTE.violet,0.16),top:'-10%',left:'-8%'}}/>
+    <div className="blob w-[360px] h-[360px]" style={{background:hexA(PALETTE.cyan,0.12),bottom:'-10%',right:'-6%',animationDelay:'-7s'}}/>
     <div className="relative min-h-full flex flex-col items-center justify-center px-4 py-10">
       <button onClick={()=>{location.hash='#/landing';}} className="mb-6 focus-ring rounded-xl"><Logo size={30} light/></button>
       <div className={cls('card w-full p-6 sm:p-8 pop-in',wide?'max-w-2xl':'max-w-md')}>
