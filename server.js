@@ -18,7 +18,8 @@ const FIREBASE_CONFIG_PATH = path.join(__dirname, 'firebase-applet-config.json')
 
 const firebaseConfig = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'));
 
-app.use(express.json({ limit: '128kb' }));
+app.use(express.json({ limit: '512kb' }));
+app.use(express.static(path.join(__dirname, 'public')));
 
 // Cached Google x509 public certs for Firebase ID token verification
 let certCache = { certs: null, expiresAt: 0 };
@@ -137,6 +138,26 @@ async function assertSafeExternalUrl(rawUrl) {
   return parsed;
 }
 
+function tryParseJson(text) {
+  const cleaned = String(text || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/i, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch {}
+  const firstObj = cleaned.indexOf('{');
+  const firstArr = cleaned.indexOf('[');
+  const start = firstObj === -1 ? firstArr : firstArr === -1 ? firstObj : Math.min(firstObj, firstArr);
+  const endObj = cleaned.lastIndexOf('}');
+  const endArr = cleaned.lastIndexOf(']');
+  const end = Math.max(endObj, endArr);
+  if (start >= 0 && end > start) {
+    const slice = cleaned.slice(start, end + 1).replace(/,\s*([}\]])/g, '$1');
+    try {
+      return JSON.parse(slice);
+    } catch {}
+  }
+  return null;
+}
+
 app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
   const body = req.body || {};
   const provider = body.provider || {};
@@ -145,28 +166,37 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
     return res.status(400).json({ error: 'A valid API key is required in your settings.', code: 'ai-key-missing' });
   }
 
-  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-12) : [];
+  const rawMessages = Array.isArray(body.messages) ? body.messages.slice(-14) : [];
   if (!rawMessages.length) {
     return res.status(400).json({ error: 'At least one message is required.' });
   }
   const cleanMessages = rawMessages
     .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string')
-    .map((m) => ({ role: m.role, content: m.content.slice(0, 8000) }));
+    .map((m) => ({ role: m.role, content: m.content.slice(0, 14000) }));
   if (!cleanMessages.length) {
     return res.status(400).json({ error: 'Messages cannot be empty.' });
   }
 
   const level = typeof body.level === 'string' ? body.level.slice(0, 32) : 'Intermediate';
-  const chunks = Array.isArray(body.context_chunks) ? body.context_chunks.slice(0, 6) : [];
+  const chunks = Array.isArray(body.context_chunks) ? body.context_chunks.slice(0, 8) : [];
   const docContext = chunks.length
-    ? `\n\nAttached document excerpts (cite page numbers as p.N when referencing):\n` +
-      chunks.map((c) => `[p.${Number(c.page) || 1}] ${String(c.content || '').slice(0, 1200)}`).join('\n---\n')
+    ? `\n\nAttached document excerpts (cite page numbers as p.N when referencing; if the document does not cover the question, state that clearly):\n` +
+      chunks.map((c) => `[p.${Number(c.page) || 1}] ${String(c.content || '').slice(0, 1500)}`).join('\n---\n')
     : '';
 
-  const systemInstruction =
-    `You are LearnYourself AI Study Assistant. Explain concepts clearly at the ${level} level with concrete examples, key takeaways, and common pitfalls.` +
-    (docContext ? ' Ground answers in the attached excerpts and cite page numbers where relevant.' : '') +
-    docContext;
+  const wantJson = !!body.json || body.response_format?.mime_type === 'application/json';
+  const customSys = typeof body.system === 'string' && body.system.trim() ? body.system.trim().slice(0, 4000) : '';
+  const schema = body.schema && typeof body.schema === 'object' ? body.schema : null;
+
+  let systemInstruction = customSys
+    ? customSys + docContext
+    : `You are LearnYourself AI Study Assistant. Explain concepts clearly at the ${level} level with concrete examples, key takeaways, and common pitfalls.` +
+      (docContext ? ' Ground answers in the attached excerpts and cite page numbers where relevant.' : '') +
+      docContext;
+
+  if (wantJson && !/strict json/i.test(systemInstruction)) {
+    systemInstruction += '\n\nRespond with STRICT valid JSON only (no markdown code fences or commentary outside JSON).';
+  }
 
   const pType = String(provider.type || 'gemini');
   const model = typeof provider.model === 'string' && provider.model.trim()
@@ -195,17 +225,30 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
             type: m.role === 'assistant' ? 'model_output' : 'user_input',
             content: [{ type: 'text', text: m.content }],
           }));
-      const interaction = await ai.interactions.create({
+      const createOpts = {
         model,
         input,
         system_instruction: systemInstruction,
         store: false,
-      });
+      };
+      if (wantJson) {
+        createOpts.response_format = schema
+          ? { type: 'text', mime_type: 'application/json', schema }
+          : { type: 'text', mime_type: 'application/json' };
+      }
+      const interaction = await ai.interactions.create(createOpts);
       const reply = (interaction.output_text || '').trim();
       if (!reply) {
         return res.status(502).json({ error: 'Gemini returned an empty response.' });
       }
-      return res.json({ reply, citations: [], follow_ups: [], model });
+      const parsedJson = wantJson ? tryParseJson(reply) : null;
+      return res.json({
+        reply,
+        json: parsedJson,
+        citations: Array.isArray(parsedJson?.citations) ? parsedJson.citations : [],
+        follow_ups: Array.isArray(parsedJson?.follow_ups) ? parsedJson.follow_ups : [],
+        model,
+      });
     }
 
     if (pType === 'anthropic') {
@@ -219,7 +262,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
       const upstream = await fetch(finalHref, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(30000),
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': apiKey,
@@ -227,7 +270,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
         },
         body: JSON.stringify({
           model,
-          max_tokens: 1200,
+          max_tokens: wantJson ? 4096 : 1600,
           system: systemInstruction,
           messages: cleanMessages,
         }),
@@ -242,7 +285,17 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
       const reply = Array.isArray(data.content)
         ? data.content.filter((b) => b.type === 'text').map((b) => b.text).join('\n').trim()
         : '';
-      return res.json({ reply: reply || 'No response text returned.', citations: [], follow_ups: [], model });
+      if (!reply) {
+        return res.status(502).json({ error: 'Provider returned an empty response.' });
+      }
+      const parsedJson = wantJson ? tryParseJson(reply) : null;
+      return res.json({
+        reply,
+        json: parsedJson,
+        citations: Array.isArray(parsedJson?.citations) ? parsedJson.citations : [],
+        follow_ups: Array.isArray(parsedJson?.follow_ups) ? parsedJson.follow_ups : [],
+        model,
+      });
     }
 
     // Default custom provider: OpenAI-compatible chat completions endpoint
@@ -255,20 +308,28 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
     if (!/\/(chat\/completions|completions|responses)\/?$/i.test(parsed.pathname)) {
       finalHref = `${parsed.origin}${parsed.pathname.replace(/\/$/, '')}/chat/completions`;
     }
-    const upstream = await fetch(finalHref, {
-      method: 'POST',
-      redirect: 'error',
-      signal: AbortSignal.timeout(25000),
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
+    const callOpenAiCompat = async (withJsonObject) => {
+      const payload = {
         model,
         messages: [{ role: 'system', content: systemInstruction }, ...cleanMessages],
-        temperature: 0.4,
-      }),
-    });
+        temperature: wantJson ? 0.2 : 0.4,
+      };
+      if (withJsonObject) payload.response_format = { type: 'json_object' };
+      return fetch(finalHref, {
+        method: 'POST',
+        redirect: 'error',
+        signal: AbortSignal.timeout(30000),
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify(payload),
+      });
+    };
+    let upstream = await callOpenAiCompat(wantJson);
+    if (!upstream.ok && upstream.status === 400 && wantJson) {
+      upstream = await callOpenAiCompat(false);
+    }
     const rawText = await upstream.text();
     let data = {};
     try { data = JSON.parse(rawText); } catch {}
@@ -283,7 +344,14 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
     if (!reply) {
       return res.status(502).json({ error: 'Custom provider returned an empty response.' });
     }
-    return res.json({ reply, citations: [], follow_ups: [], model });
+    const parsedJson = wantJson ? tryParseJson(reply) : null;
+    return res.json({
+      reply,
+      json: parsedJson,
+      citations: Array.isArray(parsedJson?.citations) ? parsedJson.citations : [],
+      follow_ups: Array.isArray(parsedJson?.follow_ups) ? parsedJson.follow_ups : [],
+      model,
+    });
   } catch (err) {
     const status = err?.status || err?.statusCode;
     const msg = err?.message || 'AI request failed.';

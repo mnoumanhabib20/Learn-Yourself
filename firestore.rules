@@ -227,7 +227,7 @@ service cloud.firestore {
         && data.topic_name is string && data.topic_name.size() >= 1 && data.topic_name.size() <= 200
         && isOptId(data, 'subject_id')
         && data.score is number && data.score >= 0 && data.score <= 100
-        && data.band is string && data.band in ['Strong', 'Moderate', 'Weak']
+        && data.band is string && data.band in ['Strong', 'Moderate', 'Weak', 'strong', 'moderate', 'weak']
         && data.attempts is number && data.attempts >= 0 && data.attempts <= 100000
         && data.trend is list && data.trend.size() <= 20
         && (data.trend.size() == 0 || data.trend[0] is number)

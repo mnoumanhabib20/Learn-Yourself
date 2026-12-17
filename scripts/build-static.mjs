@@ -25,6 +25,10 @@ fs.mkdirSync(dist, { recursive: true });
 fs.copyFileSync(entryHtml, path.join(dist, 'index.html'));
 fs.copyFileSync(entryHtml, path.join(dist, '404.html'));
 fs.copyFileSync(firebaseCfg, path.join(dist, 'firebase-applet-config.json'));
+const publicAssets = path.join(root, 'public', 'assets');
+if (fs.existsSync(publicAssets)) {
+  fs.cpSync(publicAssets, path.join(dist, 'assets'), { recursive: true });
+}
 fs.writeFileSync(path.join(dist, '.nojekyll'), '');
 
-console.log('Built static GitHub Pages bundle in dist/ (index.html, 404.html, firebase-applet-config.json, .nojekyll).');
+console.log('Built static GitHub Pages bundle in dist/ (index.html, 404.html, firebase-applet-config.json, assets/, .nojekyll).');
