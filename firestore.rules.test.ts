@@ -14,7 +14,7 @@ const dirtyDozenAssertions = [
   { name: '6. Immutable createdAt & user_id enforced', check: () => rulesSource.includes('incoming().createdAt == existing().createdAt') && rulesSource.includes('incoming().user_id == existing().user_id') },
   { name: '7. Strict create key allowlists (hasAll + hasOnly)', check: () => rulesSource.includes('.keys().hasAll(') && rulesSource.includes('.keys().hasOnly(') },
   { name: '8. Action-based update key allowlists (affectedKeys)', check: () => rulesSource.includes('incoming().diff(existing()).affectedKeys().hasOnly(') },
-  { name: '9. Bounded array checks enforced', check: () => rulesSource.includes('nodes.size() <= 200') && rulesSource.includes("isOptList(data, 'topics', 100)") },
+  { name: '9. Bounded array checks enforced', check: () => rulesSource.includes('nodes.size() <= 200') && rulesSource.includes("isOptList(data, 'topics', 100)") && rulesSource.includes("isOptList(data, 'concepts', 30)") && rulesSource.includes("isOptList(data, 'study_questions', 20)") },
   { name: '10. PII email strictly isolated to /users/{userId}', check: () => rulesSource.includes('match /users/{userId}') && !rulesSource.includes('allow read: if isSignedIn();') },
   { name: '11. All 17 workspace collections explicitly matched', check: () => ['profiles','user_settings','subjects','deadlines','documents','document_chunks','quizzes','quiz_questions','quiz_attempts','quiz_answers','learning_progress','mind_maps','chat_conversations','chat_messages','study_activity','mistakes','saved_views'].every(c => rulesSource.includes(`match /${c}/{docId}`)) },
   { name: '12. Invalid status/enum values blocked', check: () => rulesSource.includes("in ['todo', 'doing', 'done']") && rulesSource.includes("in ['low', 'medium', 'high']") },

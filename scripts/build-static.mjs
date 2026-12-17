@@ -25,9 +25,24 @@ fs.mkdirSync(dist, { recursive: true });
 fs.copyFileSync(entryHtml, path.join(dist, 'index.html'));
 fs.copyFileSync(entryHtml, path.join(dist, '404.html'));
 fs.copyFileSync(firebaseCfg, path.join(dist, 'firebase-applet-config.json'));
+const distAssets = path.join(dist, 'assets');
+fs.mkdirSync(distAssets, { recursive: true });
 const publicAssets = path.join(root, 'public', 'assets');
 if (fs.existsSync(publicAssets)) {
-  fs.cpSync(publicAssets, path.join(dist, 'assets'), { recursive: true });
+  for (const entry of fs.readdirSync(publicAssets, { withFileTypes: true })) {
+    if (entry.name === 'aistudio') continue;
+    fs.cpSync(path.join(publicAssets, entry.name), path.join(distAssets, entry.name), { recursive: true });
+  }
+}
+const rootAssets = path.join(root, 'assets');
+if (fs.existsSync(rootAssets)) {
+  for (const entry of fs.readdirSync(rootAssets, { withFileTypes: true })) {
+    if (entry.name === 'aistudio') continue;
+    const target = path.join(distAssets, entry.name);
+    if (!fs.existsSync(target)) {
+      fs.cpSync(path.join(rootAssets, entry.name), target, { recursive: true });
+    }
+  }
 }
 fs.writeFileSync(path.join(dist, '.nojekyll'), '');
 

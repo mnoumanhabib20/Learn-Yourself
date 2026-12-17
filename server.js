@@ -20,6 +20,7 @@ const firebaseConfig = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8'))
 
 app.use(express.json({ limit: '512kb' }));
 app.use(express.static(path.join(__dirname, 'public')));
+app.use('/assets', express.static(path.join(__dirname, 'assets')));
 
 // Cached Google x509 public certs for Firebase ID token verification
 let certCache = { certs: null, expiresAt: 0 };
@@ -178,7 +179,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
   }
 
   const level = typeof body.level === 'string' ? body.level.slice(0, 32) : 'Intermediate';
-  const chunks = Array.isArray(body.context_chunks) ? body.context_chunks.slice(0, 8) : [];
+  const chunks = Array.isArray(body.context_chunks) ? body.context_chunks.slice(0, 24) : [];
   const docContext = chunks.length
     ? `\n\nAttached document excerpts (cite page numbers as p.N when referencing; if the document does not cover the question, state that clearly):\n` +
       chunks.map((c) => `[p.${Number(c.page) || 1}] ${String(c.content || '').slice(0, 1500)}`).join('\n---\n')

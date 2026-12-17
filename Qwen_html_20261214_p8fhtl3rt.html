@@ -6,8 +6,8 @@
 <title>LearnYourself — Your Intelligent Academic Workspace</title>
 <meta name="description" content="Organize deadlines, understand hard topics, take quizzes, find your mistakes, and track mastery."/>
 <meta name="theme-color" content="#F4F5FC"/>
-<link rel="icon" type="image/png" href="./assets/aistudio/image_47ae1434.png"/>
-<link rel="apple-touch-icon" href="./assets/aistudio/image_47ae1434.png"/>
+<link rel="icon" type="image/png" href="./assets/app-icon.png"/>
+<link rel="apple-touch-icon" href="./assets/app-icon.png"/>
 <link rel="preconnect" href="https://fonts.googleapis.com"/><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet"/>
 <script src="https://cdn.tailwindcss.com"></script>
@@ -153,7 +153,7 @@ pre.code{font-family:"JetBrains Mono",monospace;font-size:.78rem;line-height:1.6
 <body>
 <div id="root">
   <div style="height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#F4F5FC;color:#161A2E;font-family:'Space Grotesk',sans-serif;gap:18px;">
-    <svg width="52" height="52" viewBox="0 0 32 32" style="animation:floaty 2s ease-in-out infinite"><rect width="32" height="32" rx="8" fill="#7C5CFF"/><path d="M16 6l2.6 6.4L25 15l-6.4 2.6L16 24l-2.6-6.4L7 15l6.4-2.6z" fill="#22D3EE"/></svg>
+    <img src="./assets/app-icon.png" alt="LearnYourself icon" width="60" height="60" style="width:60px;height:60px;object-fit:contain;display:block;animation:floaty 2s ease-in-out infinite"/>
     <div style="font-size:20px;font-weight:600;">LearnYourself</div>
     <div style="font-size:12px;color:#5A6180;font-family:Inter,sans-serif;">Warming up your workspace…</div>
   </div>
@@ -321,8 +321,13 @@ const fmtNum=(n)=>{const r=Math.round(n*1e6)/1e6;return Number.isInteger(r)?Stri
 
 /* ================= INDEXEDDB VAULT ================= */
 const DB = (()=>{ let dbp=null;
-  function open(){ if(dbp)return dbp; dbp=new Promise((res,rej)=>{ const rq=indexedDB.open('learnyourself',1);
-    rq.onupgradeneeded=(e)=>{const db=e.target.result;const rows=db.createObjectStore('rows',{keyPath:'_k'});rows.createIndex('by_t','_t');db.createObjectStore('kv');db.createObjectStore('users',{keyPath:'email'});};
+  function open(){ if(dbp)return dbp; dbp=new Promise((res,rej)=>{ const rq=indexedDB.open('learnyourself',2);
+    rq.onupgradeneeded=(e)=>{const db=e.target.result;
+      if(!db.objectStoreNames.contains('rows')){const rows=db.createObjectStore('rows',{keyPath:'_k'});rows.createIndex('by_t','_t');}
+      if(!db.objectStoreNames.contains('kv'))db.createObjectStore('kv');
+      if(!db.objectStoreNames.contains('users'))db.createObjectStore('users',{keyPath:'email'});
+      if(!db.objectStoreNames.contains('doc_files'))db.createObjectStore('doc_files',{keyPath:'id'});
+    };
     rq.onsuccess=()=>res(rq.result); rq.onerror=()=>rej(rq.error);}); return dbp;}
   const tx=async(store,mode,fn)=>{const db=await open();return new Promise((res,rej)=>{const t=db.transaction(store,mode);const out=fn(t.objectStore(store));t.oncomplete=()=>res(out&&out.result!==undefined?out.result:out);t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error);});};
   return {
@@ -337,6 +342,9 @@ const DB = (()=>{ let dbp=null;
     userGet:async email=>{const db=await open();return new Promise((res,rej)=>{const r=db.transaction('users').objectStore('users').get(email);r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error);});},
     userPut:async u=>tx('users','readwrite',s=>s.put(u)),
     userDel:async email=>tx('users','readwrite',s=>s.delete(email)),
+    docFilePut:async rec=>{try{return await tx('doc_files','readwrite',s=>s.put(rec));}catch(_){return null;}},
+    docFileGet:async id=>{try{const db=await open();return await new Promise((res,rej)=>{const r=db.transaction('doc_files').objectStore('doc_files').get(id);r.onsuccess=()=>res(r.result||null);r.onerror=()=>rej(r.error);});}catch(_){return null;}},
+    docFileDel:async ids=>{const list=Array.isArray(ids)?ids:[ids];if(!list.length)return;try{return await tx('doc_files','readwrite',s=>{list.forEach(id=>s.delete(id));});}catch(_){}}
   };
 })();
 
@@ -671,6 +679,74 @@ function retrieve(query,chunks,topK=4){
     return{chunk:c,score,hits};
   }).filter(s=>s.hits>0).sort((a,b)=>b.score-a.score);
   return scored.slice(0,topK);
+}
+function sampleDocChunks(chunks,maxCount=20,query=''){
+  const sorted=(Array.isArray(chunks)?chunks:[]).slice().sort((a,b)=>(a.page-b.page)||(a.ord-b.ord));
+  if(sorted.length<=maxCount)return sorted;
+  const picked=new Map();
+  const add=(c)=>{if(c&&picked.size<maxCount)picked.set(c.id||(c.page+':'+c.ord),c);};
+  if(query&&query.trim()){
+    retrieve(query,sorted,Math.ceil(maxCount*0.6)).forEach(h=>add(h.chunk));
+  }
+  add(sorted[0]);
+  add(sorted[sorted.length-1]);
+  const need=maxCount-picked.size;
+  if(need>0){
+    const step=sorted.length/need;
+    for(let i=0;i<sorted.length&&picked.size<maxCount;i+=Math.max(1,step)){
+      add(sorted[Math.min(sorted.length-1,Math.floor(i))]);
+    }
+    for(let i=0;i<sorted.length&&picked.size<maxCount;i++)add(sorted[i]);
+  }
+  return[...picked.values()].sort((a,b)=>(a.page-b.page)||(a.ord-b.ord));
+}
+function extractLocalDocAnalysis(docName,pages,chunks){
+  const list=(Array.isArray(chunks)&&chunks.length)?chunks:chunkPages(pages||[]);
+  const topicSet=new Set();
+  const addTopic=(raw)=>{
+    const s=String(raw||'').replace(/^[\d.\-#*•]+\s*/,'').replace(/\s+/g,' ').trim();
+    if(s.length>=3&&s.length<=70&&topicSet.size<12)topicSet.add(s);
+  };
+  (pages||[]).forEach(p=>{
+    String(p.text||'').split(/\n+/).forEach(line=>{
+      const l=line.trim();
+      if(!l||l.startsWith('(no extractable'))return;
+      if(/^#{1,4}\s+/.test(l))addTopic(l.replace(/^#{1,4}\s+/,''));
+      else if(/^(chapter|section|unit|module|lecture|topic|part)\s+[\dA-Za-z.:-]+[:\s-]+(.{3,60})/i.test(l)){
+        const m=l.match(/^(?:chapter|section|unit|module|lecture|topic|part)\s+[\dA-Za-z.:-]+[:\s-]+(.{3,60})/i);
+        if(m)addTopic(m[1]);
+      }else if(l.length>=5&&l.length<=55&&!/[.!?]$/.test(l)&&/^[A-Z]/.test(l)&&l.split(/\s+/).length<=7){
+        addTopic(l);
+      }
+    });
+  });
+  if(topicSet.size<4){
+    const freq={};
+    list.forEach(c=>tokens(c.content).forEach(w=>{if(w.length>=4)freq[w]=(freq[w]||0)+1;}));
+    Object.entries(freq).sort((a,b)=>b[1]-a[1]).slice(0,8).forEach(([w])=>addTopic(w.charAt(0).toUpperCase()+w.slice(1)));
+  }
+  const topics=[...topicSet].slice(0,12);
+  const spaced=sampleDocChunks(list,Math.min(6,list.length));
+  const summaryParts=spaced.map(c=>{
+    const sents=c.content.match(/[^.!?]+[.!?]*/g)||[c.content];
+    return `${(sents[0]||c.content).trim().slice(0,220)} (p.${c.page})`;
+  });
+  const concepts=spaced.slice(0,6).map((c,i)=>{
+    const sents=c.content.match(/[^.!?]+[.!?]*/g)||[c.content];
+    return{
+      title:topics[i]||`Key takeaway (p.${c.page})`,
+      detail:sents.slice(0,2).join(' ').trim().slice(0,260),
+      page:Number(c.page)||1
+    };
+  });
+  const baseName=String(docName||'this document').replace(/\.[^.]+$/,'');
+  const studyQuestions=(topics.length?topics.slice(0,5).map(t=>`Explain "${t}" based on ${baseName} and cite the page.`):[`Summarize the core concepts covered in ${baseName}.`,`What definitions and rules appear across the pages of ${baseName}?`,`What mistakes should a student avoid when applying ${baseName}?`]);
+  return{
+    summary:summaryParts.join(' ').slice(0,15000)||`Extracted ${list.length} text chunks across ${(pages||[]).length||1} pages from ${docName}.`,
+    topics,
+    concepts,
+    studyQuestions:studyQuestions.slice(0,6)
+  };
 }
 function gradeShort(q,answer){
   const a=norm(answer); if(!a)return{correct:false,matched:0};
@@ -1035,7 +1111,7 @@ const TABLE_ALLOWED_KEYS={
   user_settings:['id','user_id','theme','sound','volume','level','tts_rate','tts_pitch','reduced_motion','demo_banner_hidden','cloud','ai_config','created_at','updated_at'],
   subjects:['id','user_id','name','color','icon','position','lib','topics','created_at','updated_at'],
   deadlines:['id','user_id','title','subject_id','due_at','priority','status','position','notes','created_at','updated_at'],
-  documents:['id','user_id','name','kind','size_bytes','page_count','storage_path','created_at','updated_at'],
+  documents:['id','user_id','name','kind','size_bytes','page_count','storage_path','summary','concepts','study_questions','topics','analyzed_at','analysis_source','created_at','updated_at'],
   document_chunks:['id','user_id','document_id','page','ord','content','created_at','updated_at'],
   quizzes:['id','user_id','subject_id','topic_id','topic_name','level','source','created_at','updated_at'],
   quiz_questions:['id','user_id','quiz_id','ord','type','question','options','answer','explanation','concept','created_at','updated_at'],
@@ -1217,6 +1293,14 @@ const store=(()=>{
   }
   async function persistPut(t,rows){
     if(t==='user_settings'&&engine==='cloud')return;
+    if(engine==='cloud'&&uid){
+      try{
+        const existing=await DB.byTable(t);
+        const keepIds=new Set(rows.map(r=>r.id));
+        const stale=existing.filter(r=>r.user_id===uid&&r._e==='cloud'&&!keepIds.has(r.id)).map(r=>r._k);
+        if(stale.length)await DB.delKeys(stale);
+      }catch(_){}
+    }
     await DB.putRows(rows.map(r=>wrap(t,strip(r))));
   }
   async function hydrate(u,e){
@@ -1307,7 +1391,8 @@ const store=(()=>{
     stopListeners();
     const{fsMod}=FB.mods;const db=FB.db;
     CLOUD_TABLES.forEach(t=>{
-      const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.where('user_id','==',u),fsMod.limit(500));
+      const lim=t==='document_chunks'?2000:500;
+      const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.where('user_id','==',u),fsMod.limit(lim));
       const unsub=fsMod.onSnapshot(q,(snap)=>{
         const rows=snap.docs.map(d=>strip({id:d.id,...d.data()}));
         cache[t]=rows;
@@ -1387,10 +1472,20 @@ const store=(()=>{
   async function initialFetchAll(u){
     const{fsMod}=FB.mods;const db=FB.db;
     const results=await Promise.all(CLOUD_TABLES.map(async t=>{
+      const maxTotal=t==='document_chunks'?5000:1500;
+      const out=[];let lastDoc=null;
       try{
-        const q=fsMod.query(fsMod.collection(db,'users',u,t),fsMod.where('user_id','==',u),fsMod.limit(500));
-        const snap=await fsMod.getDocs(q);
-        return snap.docs.map(d=>strip({id:d.id,...d.data()}));
+        while(out.length<maxTotal){
+          const parts=[fsMod.collection(db,'users',u,t),fsMod.where('user_id','==',u)];
+          if(lastDoc)parts.push(fsMod.startAfter(lastDoc));
+          parts.push(fsMod.limit(500));
+          const snap=await fsMod.getDocs(fsMod.query(...parts));
+          if(!snap.docs.length)break;
+          snap.docs.forEach(d=>out.push(strip({id:d.id,...d.data()})));
+          if(snap.docs.length<500)break;
+          lastDoc=snap.docs[snap.docs.length-1];
+        }
+        return out;
       }catch(e){
         FB.handleFirestoreError(e,OperationType.LIST,`users/${u}/${t}`);
       }
@@ -1654,6 +1749,20 @@ const store=(()=>{
       })().catch(()=>{});
       return row;
     },
+    async insertAsync(t,data){
+      if(t==='user_settings'&&engine==='cloud'){
+        const row=writeLocalUserSettings(resolveActiveUid(uid),data);
+        emit('user_settings');Bus.post('user_settings');
+        return row;
+      }
+      const row=sanitizeRow(t,{id:data.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...data});
+      cache[t]=[...(cache[t]||[]),row];emit(t);
+      try{
+        if(engine==='cloud'){await fsWrite({op:'insert',t,row});await DB.putRows([wrap(t,strip(row))]);}
+        else{await DB.putRows([wrap(t,row)]);Bus.post(t);}
+      }catch(e){cache[t]=cache[t].filter(r=>r.id!==row.id);emit(t);throw e;}
+      return row;
+    },
     insertMany(t,rows,{raw}={}){
       if(t==='user_settings'&&engine==='cloud'){
         const latest=rows[rows.length-1];
@@ -1667,6 +1776,19 @@ const store=(()=>{
         if(engine==='cloud'){await fsBatchWrite(full.map(r=>({op:'insert',t,row:r})));await persistPut(t,full);}
         else{await DB.putRows(full.map(r=>wrap(t,r)));Bus.post(t);}
       })().catch(()=>{});
+      return full;
+    },
+    async insertManyAsync(t,rows,{raw}={}){
+      if(t==='user_settings'&&engine==='cloud'){
+        const latest=rows[rows.length-1];
+        const saved=latest?[writeLocalUserSettings(resolveActiveUid(uid),latest)]:[];
+        emit('user_settings');Bus.post('user_settings');
+        return saved;
+      }
+      const full=rows.map(r=>sanitizeRow(t,raw?r:{id:r.id||uuid(),user_id:uid,created_at:nowISO(),updated_at:nowISO(),...r}));
+      cache[t]=[...(cache[t]||[]),...full];emit(t);
+      if(engine==='cloud'){await fsBatchWrite(full.map(r=>({op:'insert',t,row:r})));await DB.putRows(full.map(r=>wrap(t,strip(r))));}
+      else{await DB.putRows(full.map(r=>wrap(t,r)));Bus.post(t);}
       return full;
     },
     update(t,id,patch){
@@ -1685,6 +1807,22 @@ const store=(()=>{
           else{await DB.putRows([wrap(t,next)]);Bus.post(t);}
         }catch(e){cache[t]=cache[t].map(r=>r.id===id?prev:r);emit(t);throw e;}
       })().catch(()=>{});
+      return next;
+    },
+    async updateAsync(t,id,patch){
+      if(t==='user_settings'&&engine==='cloud'){
+        const next=writeLocalUserSettings(resolveActiveUid(uid),patch);
+        emit('user_settings');Bus.post('user_settings');
+        return next;
+      }
+      const prev=(cache[t]||[]).find(r=>r.id===id);if(!prev)return null;
+      const cleanPatch=sanitizePatch(t,patch);
+      const next={...prev,...cleanPatch,updated_at:nowISO()};
+      cache[t]=cache[t].map(r=>r.id===id?next:r);emit(t);
+      try{
+        if(engine==='cloud'){await fsWrite({op:'update',t,id,patch:cleanPatch,updated_at:next.updated_at});await DB.putRows([wrap(t,strip(next))]);}
+        else{await DB.putRows([wrap(t,next)]);Bus.post(t);}
+      }catch(e){cache[t]=cache[t].map(r=>r.id===id?prev:r);emit(t);throw e;}
       return next;
     },
     updateMany(t,patches){
@@ -1734,7 +1872,7 @@ const store=(()=>{
           const cloudGroups=groups.filter(g=>g.t!=='user_settings');
           const ops=cloudGroups.flatMap(({t,rows})=>rows.map(r=>({op:'upsert',t,row:sanitizeRow(t,r)})));
           await fsBatchWrite(ops);
-          await Promise.all(cloudGroups.map(g=>persistPut(g.t,g.rows)));
+          await Promise.all(cloudGroups.map(g=>DB.putRows(g.rows.map(r=>wrap(g.t,strip(r))))));
         }else{
           await DB.putRows(groups.flatMap(({t,rows})=>rows.map(r=>wrap(t,r))));
           groups.forEach(g=>Bus.post(g.t));
@@ -1744,6 +1882,8 @@ const store=(()=>{
     async wipeWorkspace(){
       const keep=['profiles','user_settings'];
       const ops=[];
+      const docIds=(cache.documents||[]).map(d=>d.id);
+      if(docIds.length)await DB.docFileDel(docIds);
       for(const t of TABLES.filter(t=>!keep.includes(t))){
         const ids=(cache[t]||[]).map(r=>r.id);
         ids.forEach(id=>ops.push({op:'delete',t,id}));
@@ -1849,7 +1989,7 @@ async function callProviderDirect(provider,body,signal){
   const rawMsgs=Array.isArray(body.messages)?body.messages.slice(-14):[];
   const cleanMsgs=rawMsgs.filter(m=>m&&(m.role==='user'||m.role==='assistant')&&typeof m.content==='string').map(m=>({role:m.role,content:m.content.slice(0,14000)}));
   const level=typeof body.level==='string'?body.level.slice(0,32):'Intermediate';
-  const chunks=Array.isArray(body.context_chunks)?body.context_chunks.slice(0,8):[];
+  const chunks=Array.isArray(body.context_chunks)?body.context_chunks.slice(0,24):[];
   const docCtx=chunks.length?'\n\nAttached document excerpts (cite page numbers as p.N when referencing; if the document does not cover the question, state that clearly):\n'+chunks.map(c=>`[p.${Number(c.page)||1}] ${String(c.content||'').slice(0,1500)}`).join('\n---\n'):'';
   const wantJson=!!body.json||body.response_format?.mime_type==='application/json';
   const customSys=typeof body.system==='string'&&body.system.trim()?body.system.trim().slice(0,4000):'';
@@ -2025,7 +2165,7 @@ Return STRICT JSON:
   "world": "2-3 sentences explaining real-world applications",
   "mistake": {"wrong": "Common student misconception", "fix": "Exact correction"}
 }`;
-    const d=await this.json(sys,`Teach the topic "${topicName}"${subjectName?` in the course "${subjectName}"`:''} (student currently viewing ${lv} level).`,{context_chunks:docChunks?docChunks.slice(0,6):[]});
+    const d=await this.json(sys,`Teach the topic "${topicName}"${subjectName?` in the course "${subjectName}"`:''} (student currently viewing ${lv} level).`,{context_chunks:docChunks?sampleDocChunks(docChunks,16,topicName):[]});
     return{
       levels:Array.isArray(d.levels)&&d.levels.length>=3?d.levels.slice(0,3).map(String):[String(d.levels?.[0]||topicName),String(d.levels?.[1]||d.levels?.[0]||topicName),String(d.levels?.[2]||d.levels?.[0]||topicName)],
       points:Array.isArray(d.points)?d.points.slice(0,6).map(p=>({h:String(p?.h||'Key concept'),d:String(p?.d||'')})):[],
@@ -2079,7 +2219,7 @@ Return STRICT JSON:
     {"t": "sa", "q": "short conceptual question", "a": "concise model answer", "k": ["keyword1", "keyword2", "keyword3"], "x": "explanation", "c": "concept tag"}
   ]
 }`;
-      const d=await this.json(sys,`Generate exactly ${need} non-repeating ${normType==='mixed'?'mixed':normType.toUpperCase()} quiz questions on "${topicName}" at ${lv} difficulty.${avoid}`,{context_chunks:docChunks?docChunks.slice(0,6):[]});
+      const d=await this.json(sys,`Generate exactly ${need} non-repeating ${normType==='mixed'?'mixed':normType.toUpperCase()} quiz questions on "${topicName}" at ${lv} difficulty.${avoid}`,{context_chunks:docChunks?sampleDocChunks(docChunks,18,topicName):[]});
       const raw=Array.isArray(d.questions)?d.questions:(Array.isArray(d)?d:[]);
       let addedThisRound=0;
       for(const q of raw){
@@ -2193,7 +2333,7 @@ Return STRICT JSON:
     {"label": "Branch name", "kids": [{"label": "Sub-concept", "subs": ["Detail 1"]}]}
   ]
 }`;
-    const d=await this.json(sys,`Build a depth-${dNum} mind map for: ${topic}`,{context_chunks:docChunks?docChunks.slice(0,6):[]});
+    const d=await this.json(sys,`Build a depth-${dNum} mind map for: ${topic}`,{context_chunks:docChunks?sampleDocChunks(docChunks,16,topic):[]});
     const nodes=[{id:'n0',label:String(topic).slice(0,48),parent:null,depth:0}];
     let c=1;const push=(label,parent,dp)=>{const id='n'+(c++);nodes.push({id,label:String(label||'Concept').slice(0,70),parent,depth:dp});return id;};
     const branches=(Array.isArray(d.branches)?d.branches:[]).slice(0,5);
@@ -2219,18 +2359,21 @@ Return STRICT JSON: {"children": ["Sub-concept 1", "Sub-concept 2", "Sub-concept
     return(Array.isArray(d.children)?d.children:[]).map(s=>String(s).trim()).filter(Boolean).slice(0,4);
   },
   async summarizeDoc(docName,chunks){
-    const sys=`Summarize this student document clearly using ONLY information from the attached excerpts. Cite page numbers.
+    const sampled=sampleDocChunks(chunks,20);
+    const sys=`Analyze and extract all key study material from this student document using ONLY information from the attached excerpts. Cite page numbers.
 Return STRICT JSON:
 {
-  "summary": "3-5 sentence executive summary with (p.N) citations",
-  "concepts": [{"title": "Concept", "detail": "1-2 sentence explanation", "page": 1}, ... 3-6 items],
-  "studyQuestions": ["Practice question 1", "Practice question 2", "Practice question 3"]
+  "summary": "4-6 sentence comprehensive executive summary covering all main sections with (p.N) citations",
+  "topics": ["Concise Study Topic 1", "Topic 2", "... up to 10 key study topics from the document"],
+  "concepts": [{"title": "Concept", "detail": "1-2 sentence explanation", "page": 1}, ... 4-12 items],
+  "studyQuestions": ["Practice question 1", "Practice question 2", "... 4-8 items"]
 }`;
-    const d=await this.json(sys,`Summarize and extract key study concepts from "${docName}".`,{context_chunks:chunks.slice(0,8)});
+    const d=await this.json(sys,`Analyze and extract key study topics, concepts, summary, and practice questions from "${docName}".`,{context_chunks:sampled});
     return{
-      summary:String(d.summary||''),
-      concepts:Array.isArray(d.concepts)?d.concepts.map(c=>({title:String(c?.title||'Concept'),detail:String(c?.detail||''),page:Number(c?.page)||1})):[],
-      studyQuestions:Array.isArray(d.studyQuestions)?d.studyQuestions.map(String):[]
+      summary:String(d.summary||'').slice(0,15500),
+      topics:Array.isArray(d.topics)?d.topics.map(s=>String(s||'').trim().slice(0,80)).filter(Boolean).slice(0,12):[],
+      concepts:Array.isArray(d.concepts)?d.concepts.slice(0,20).map(c=>({title:String(c?.title||'Concept').slice(0,140),detail:String(c?.detail||'').slice(0,600),page:Number(c?.page)||1})):[],
+      studyQuestions:Array.isArray(d.studyQuestions)?d.studyQuestions.map(s=>String(s||'').trim().slice(0,300)).filter(Boolean).slice(0,12):[]
     };
   },
   async suggestTopics(subjectName,degree){
@@ -2556,9 +2699,9 @@ function AiBanner({description}){
       <button type="button" className="text-[11px] font-semibold text-violet hover:underline shrink-0" onClick={()=>openKeyModal&&openKeyModal()}>Switch / update key</button>
     </div>;
   }
-  return <div className="card px-4 py-3 mb-5 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.45),background:hexA(PALETTE.amber,0.07)}}>
-    <Chip color="amber"><Icon name="key" size={10}/>API key needed</Chip>
-    <span className="text-xs flex-1">You're signed in, but no API key is active in this browser session yet. Enter your Gemini or custom API key to run real AI everywhere.</span>
+  return <div className="card px-4 py-3 mb-5 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.coral,0.45),background:hexA(PALETTE.coral,0.06)}}>
+    <Chip color="coral"><Icon name="warn" size={10}/>API Missing</Chip>
+    <span className="text-xs flex-1">You're signed in, but no API key is added yet. Enter your Gemini or custom API key (or open the Settings guide to see how to get one).</span>
     <Btn size="sm" variant="p" icon="key" onClick={()=>openKeyModal&&openKeyModal()}>Enter API key</Btn>
   </div>;
 }
@@ -2619,7 +2762,8 @@ function QuickKeyModal({open,onClose}){
     }catch(ex){setErr(ex.message);}
   };
   return <Modal open={open} onClose={onClose} title="Connect your AI API key" footer={<>
-    <Btn variant="ghost" onClick={()=>{onClose();nav('/app/settings');}}>Open full settings</Btn>
+    <Btn variant="ghost" onClick={onClose}>Add API Later</Btn>
+    <Btn variant="ghost" onClick={()=>{onClose();nav('/app/settings',{scroll:'api-guide'});}}>API Guide & Settings</Btn>
     <Btn variant="s" loading={testing} onClick={test}>Test key</Btn>
     <Btn variant="p" icon="check" onClick={save}>Save & activate</Btn>
   </>}>
@@ -2664,7 +2808,7 @@ const NAV=[
 const PAGE_TITLES=Object.fromEntries(NAV.flatMap(g=>g.items.map(i=>[i.path,i.label])));
 function Logo({size=26,withText=true,light}){
   return <span className="inline-flex items-center gap-2.5 select-none">
-    <img src="./assets/aistudio/image_47ae1434.png" alt="LearnYourself icon" className="rounded-[10px] object-cover shrink-0" style={{width:size+8,height:size+8,boxShadow:'0 4px 14px -4px rgba(124,92,255,.35)'}}/>
+    <img src="./assets/app-icon.png" alt="LearnYourself icon" className="object-contain shrink-0 block" style={{width:size+10,height:size+10}}/>
     {withText&&<span className={cls('font-display font-bold tracking-tight',light?'text-lg':'text-[17px]')}>Learn<span className="grad-text">Yourself</span></span>}</span>;
 }
 function Avatar({profile,size=32}){
@@ -3466,7 +3610,7 @@ function AssistantPage(){
       <div className="px-4 py-3 border-b border-line flex items-center gap-2 flex-wrap shrink-0">
         <IBtn icon="panel" label="Conversations" className="md:hidden" onClick={()=>setListOpen(true)}/>
         <div className="min-w-0 flex-1"><div className="font-display font-semibold text-sm truncate">{active?active.title:'AI Study Assistant'}</div>
-          <div className="text-[10px] text-mut flex items-center gap-1.5 flex-wrap">{ai.isCloud?(ai.hasKey?<><span className="w-1.5 h-1.5 rounded-full bg-mint"/><Icon name="cloud" size={10}/><span>AI Active · {ai.provider.name}{ai.provider.model?' ('+ai.provider.model+')':''}</span> · <button type="button" className="text-violet font-semibold hover:underline" onClick={openKeyModal}>Switch key</button></>:<><Icon name="key" size={10} className="text-amber"/><span>API key needed</span> · <button type="button" className="text-violet font-semibold hover:underline" onClick={openKeyModal}>Enter API key</button></>):<><Icon name="database" size={10}/>Working locally (Demo mode — no real AI) · <button type="button" className="text-violet font-semibold hover:underline" onClick={async()=>{await signOut();nav('/login');}}>Sign in to use real AI for learning</button></>}</div></div>
+          <div className="text-[10px] text-mut flex items-center gap-1.5 flex-wrap">{ai.isCloud?(ai.hasKey?<><span className="w-1.5 h-1.5 rounded-full bg-mint"/><Icon name="cloud" size={10}/><span>AI Active · {ai.provider.name}{ai.provider.model?' ('+ai.provider.model+')':''}</span> · <button type="button" className="text-violet font-semibold hover:underline" onClick={openKeyModal}>Switch key</button></>:<><Icon name="warn" size={10} className="text-coral"/><span style={{color:'var(--coral-t)'}}>API Missing</span> · <button type="button" className="text-violet font-semibold hover:underline" onClick={openKeyModal}>Enter API key</button></>):<><Icon name="database" size={10}/>Working locally (Demo mode — no real AI) · <button type="button" className="text-violet font-semibold hover:underline" onClick={async()=>{await signOut();nav('/login');}}>Sign in to use real AI for learning</button></>}</div></div>
         <select className="inp !w-auto !py-1.5 !text-xs" value={level} onChange={e=>{const v=parseInt(e.target.value);setLevel(v);if(active)store.update('chat_conversations',active.id,{level:v});}} aria-label="Explanation level">
           {LEVELS.map((l,i)=><option key={l} value={i}>{l}</option>)}</select>
         <div className="relative">
@@ -3836,7 +3980,7 @@ function LearnPage(){
   const renderAskAiCard=(topicName,contextText)=><div className="card p-5" style={{borderColor:hexA(PALETTE.violet,0.38),background:'linear-gradient(135deg,'+hexA(PALETTE.violet,0.06)+','+hexA(PALETTE.cyan,0.04)+')'}}>
     <div className="flex items-center justify-between gap-2 flex-wrap mb-2.5">
       <div className="flex items-center gap-2"><Icon name="sparkles" size={17} className="text-violet"/><h3 className="font-display font-semibold">Ask AI about {topicName}</h3></div>
-      <Chip color={ai.hasKey?'mint':ai.isCloud?'amber':'amber'} className="!text-[9px]">{ai.hasKey?'AI ready':ai.isCloud?'API key needed':'Demo mode'}</Chip>
+      <Chip color={ai.hasKey?'mint':ai.isCloud?'coral':'amber'} className="!text-[9px]">{ai.hasKey?'AI ready':ai.isCloud?'API Missing':'Demo mode'}</Chip>
     </div>
     {!ai.isCloud?<div className="rounded-xl border border-line bg-surface2 px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
       <span className="text-xs text-mut">Working locally in Demo mode — real AI Q&A is turned off. <b>Sign in to use real AI for learning.</b></span>
@@ -3905,7 +4049,7 @@ function LearnPage(){
     <AiBanner description={ai.isCloud?'Study your real subjects or enter any university topic for AI lessons, inline Q&A, and custom quizzes up to 50 questions.':'Demo mode uses the 17-topic offline library. Sign in to use real AI for custom topics, Q&A, and up to 50-question custom quizzes.'}/>
     <div className="card p-5 mb-5" style={{borderColor:hexA(PALETTE.violet,0.38),background:'linear-gradient(135deg,'+hexA(PALETTE.violet,.07)+','+hexA(PALETTE.cyan,.04)+')'}}>
       <div className="flex items-center gap-2 mb-2"><Icon name="sparkles" size={17} className="text-violet"/><h3 className="font-display font-semibold">Learn any topic with AI</h3>
-        <Chip color={ai.hasKey?'mint':'amber'} className="!text-[9px] ml-auto">{ai.hasKey?'AI ready':ai.isCloud?'API key needed':'Sign in required'}</Chip></div>
+        <Chip color={ai.hasKey?'mint':ai.isCloud?'coral':'amber'} className="!text-[9px] ml-auto">{ai.hasKey?'AI ready':ai.isCloud?'API Missing':'Sign in required'}</Chip></div>
       <p className="text-xs text-mut mb-3">Type any course concept (e.g. "Backpropagation", "Red-Black Trees", "Laplace Transform", "SQL Joins") to generate a 3-level explanation, inline Ask AI Q&A, and quick or custom quizzes (up to 50 questions).</p>
       <div className="flex flex-wrap gap-2">
         <input className="inp flex-1 min-w-[200px]" value={anyTopic} onChange={e=>setAnyTopic(e.target.value)} onKeyDown={e=>e.key==='Enter'&&submitAnyTopic('lesson')} placeholder="Enter any topic to study or quiz…"/>
@@ -3993,7 +4137,7 @@ function LearnPage(){
           <ol className="space-y-3 text-sm">{['Write a one-sentence definition from memory, then check it against your notes.','List 3 key facts or rules. Cover them and recall each aloud.','Work one concrete example end-to-end without looking.','Explain where this is used in a real problem or project.','Write the mistake a beginner would make — and the fix.'].map((s,i)=><li key={i} className="flex gap-3"><span className="w-6 h-6 rounded-full bg-violet/15 text-violet font-bold text-xs flex items-center justify-center shrink-0">{i+1}</span><span className="text-mut">{s}</span></li>)}</ol>
         </div>
         :!ai.hasKey?<div className="card p-6 max-w-3xl">
-          <Chip color="amber" className="mb-3"><Icon name="key" size={10}/>API key needed</Chip>
+          <Chip color="coral" className="mb-3"><Icon name="warn" size={10}/>API Missing</Chip>
           <p className="text-sm text-mut mb-4">Connect your API key to generate a full 3-level explanation, worked example, common mistakes, and an AI-graded quiz for <b>{customTopic.name}</b>.</p>
           <Btn variant="p" icon="key" onClick={openKeyModal}>Enter API key</Btn>
         </div>
@@ -5689,10 +5833,7 @@ async function runDiagnostics(onProgress){
 function SettingsPage(){
   const{settings,updateSettings,toast,session,signOut,intent,clearIntent,nav}=useApp();
   const[diag,setDiag]=useState(null);const[diagRunning,setDiagRunning]=useState(false);
-  const diagRef=useRef(null);
-  const runDiag=async()=>{setDiagRunning(true);setDiag([]);const res=await runDiagnostics(r=>setDiag(r));setDiag(res);setDiagRunning(false);
-    const failed=res.filter(r=>!r.pass).length;toast(failed?failed+' diagnostic(s) failed — see details.':'All '+res.length+' diagnostics passed.','success');};
-  useEffect(()=>{if(intent?.scroll==='diagnostics'){setTimeout(()=>diagRef.current?.scrollIntoView({behavior:'smooth'}),150);if(intent.run)runDiag();clearIntent();}},[intent]);
+  const diagRef=useRef(null);const guideRef=useRef(null);
   const aiCfg=settings.ai_config&&Array.isArray(settings.ai_config.providers)?settings.ai_config:DEFAULT_AI_CONFIG;
   const[editingId,setEditingId]=useState(null);
   const[editForm,setEditForm]=useState({name:'',type:'gemini',baseUrl:'',model:'',apiKey:''});
@@ -5701,8 +5842,35 @@ function SettingsPage(){
   const[showNewKey,setShowNewKey]=useState(false);
   const[addingProv,setAddingProv]=useState(false);
   const[testingId,setTestingId]=useState(null);
+  const[guideOpen,setGuideOpen]=useState(false);
+  const runDiag=async()=>{setDiagRunning(true);setDiag([]);const res=await runDiagnostics(r=>setDiag(r));setDiag(res);setDiagRunning(false);
+    const failed=res.filter(r=>!r.pass).length;toast(failed?failed+' diagnostic(s) failed — see details.':'All '+res.length+' diagnostics passed.','success');};
+  useEffect(()=>{
+    if(intent?.scroll==='diagnostics'){setTimeout(()=>diagRef.current?.scrollIntoView({behavior:'smooth'}),150);if(intent.run)runDiag();clearIntent();}
+    else if(intent?.scroll==='api-guide'){setGuideOpen(true);setTimeout(()=>guideRef.current?.scrollIntoView({behavior:'smooth'}),150);clearIntent();}
+  },[intent]);
   const saveAiCfg=(next)=>updateSettings({ai_config:next});
   const startEdit=(p)=>{setEditingId(p.id);setEditForm({name:p.name||'',type:p.type||'gemini',baseUrl:p.baseUrl||'',model:p.model||'',apiKey:p.apiKey||''});setShowEditKey(false);};
+  const applyPreset=(preset)=>{
+    if(preset.id==='gemini-default'){
+      const gem=aiCfg.providers.find(p=>p.id==='gemini-default')||DEFAULT_AI_CONFIG.providers[0];
+      startEdit(gem);
+      toast('Paste your Gemini key below and click Save.','info');
+      return;
+    }
+    setAddingProv(true);
+    setNewProv({name:preset.name,type:preset.type,baseUrl:preset.baseUrl,model:preset.model,apiKey:''});
+    setShowNewKey(false);
+    toast(preset.name+' preset filled — paste your API key and save.','info');
+  };
+  const API_GUIDES=[
+    {id:'gemini-default',name:'Google Gemini (Recommended · Free Tier)',badge:'Free Tier',badgeColor:'mint',url:'https://aistudio.google.com/apikey',type:'gemini',baseUrl:'https://generativelanguage.googleapis.com',model:'gemini-4-hydrogen',steps:['Open Google AI Studio (aistudio.google.com/apikey) and sign in with your Google account.','Click "Create API key", choose or create a project, and copy the generated key.','Click "Edit" on Google Gemini (Default) above, paste your key, and press Save.']},
+    {id:'groq',name:'Groq (Fast & Free Llama / Mixtral)',badge:'Free Tier',badgeColor:'mint',url:'https://console.groq.com/keys',type:'openai-compatible',baseUrl:'https://api.groq.com/openai/v1',model:'llama-3.3-70b-versatile',steps:['Visit console.groq.com/keys and sign in with Google or GitHub.','Click "Create API Key", name it (e.g. LearnYourself), and copy the key.','Use format OpenAI-compatible, URL https://api.groq.com/openai/v1, and model llama-3.3-70b-versatile.']},
+    {id:'openrouter',name:'OpenRouter (Free & Paid Models)',badge:'Free Models',badgeColor:'cyan',url:'https://openrouter.ai/keys',type:'openai-compatible',baseUrl:'https://openrouter.ai/api/v1',model:'google/gemini-2.5-flash',steps:['Go to openrouter.ai/keys and sign in.','Click "Create Key", optionally set a credit limit, and copy your key.','Use OpenAI-compatible format, URL https://openrouter.ai/api/v1, and e.g. google/gemini-2.5-flash or any :free model.']},
+    {id:'openai',name:'OpenAI (ChatGPT / GPT-4o)',badge:'Paid / Credits',badgeColor:'sky',url:'https://platform.openai.com/api-keys',type:'openai-compatible',baseUrl:'https://api.openai.com/v1',model:'gpt-4o-mini',steps:['Sign in at platform.openai.com/api-keys and add billing credits if needed.','Click "Create new secret key" and copy it right away.','Use OpenAI-compatible format, URL https://api.openai.com/v1, and model gpt-4o-mini (or gpt-4o).']},
+    {id:'anthropic',name:'Anthropic Claude',badge:'Paid / Credits',badgeColor:'violet',url:'https://console.anthropic.com/settings/keys',type:'anthropic',baseUrl:'https://api.anthropic.com/v1',model:'claude-3-5-sonnet-latest',steps:['Open console.anthropic.com/settings/keys and sign in.','Click "Create Key" and copy the generated secret key.','Select Anthropic (/messages) format, URL https://api.anthropic.com/v1, and model claude-3-5-sonnet-latest.']},
+    {id:'deepseek',name:'DeepSeek (Affordable / Reasoning)',badge:'Low Cost',badgeColor:'amber',url:'https://platform.deepseek.com/api_keys',type:'openai-compatible',baseUrl:'https://api.deepseek.com/v1',model:'deepseek-chat',steps:['Open platform.deepseek.com/api_keys and sign in.','Click "Create new API key" and copy it.','Select OpenAI-compatible format, URL https://api.deepseek.com/v1, and model deepseek-chat (or deepseek-reasoner). Other OpenAI-compatible hosts like Mistral (https://api.mistral.ai/v1) and Together AI (https://api.together.xyz/v1) work the exact same way.']},
+  ];
   const saveEdit=()=>{
     if(!editForm.name.trim()){toast('Provider name is required.','error');return;}
     if(editForm.type!=='gemini'&&!/^https:\/\/\S+/i.test(editForm.baseUrl.trim())){toast('Provider URL must start with https://','error');return;}
@@ -5721,7 +5889,7 @@ function SettingsPage(){
     toast('Custom API provider added & activated.','success');
   };
   const testProvider=async(p)=>{
-    if(!p.apiKey){toast('Enter an API key first to test.','error');return;}
+    if(!p.apiKey){toast('API Missing — enter an API key first to test.','error');return;}
     setTestingId(p.id);
     try{
       await AI.call('/api/ai/chat',{messages:[{role:'user',content:'Reply with OK.'}],level:'Beginner',providerOverride:p});
@@ -5767,21 +5935,26 @@ function SettingsPage(){
       <div className="space-y-2.5 mb-4">
         {aiCfg.providers.map(p=>{
           const isActive=aiCfg.activeId===p.id;
+          const hasProvKey=!!(p.apiKey&&p.apiKey.trim());
           const isEditing=editingId===p.id;
-          return <div key={p.id} className={cls('rounded-xl border p-3.5 transition-colors',isActive?'border-violet bg-violet/6':'border-line bg-surface2')}>
+          return <div key={p.id} className={cls('rounded-xl border p-3.5 transition-colors',isActive?(hasProvKey?'border-violet bg-violet/6':'border-coral/50 bg-coral/5'):'border-line bg-surface2')}>
             {!isEditing?<>
               <div className="flex items-start justify-between gap-2 flex-wrap">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <span className="font-semibold text-sm">{p.name}</span>
                     <Chip color={p.type==='gemini'?'sky':'violet'} className="!text-[10px]">{p.type==='gemini'?'Gemini':p.type==='anthropic'?'Anthropic':'OpenAI-compatible'}</Chip>
-                    {isActive&&<Chip color="mint" className="!text-[10px]"><Icon name="checkCircle" size={10}/>Active</Chip>}
+                    {isActive&&hasProvKey&&<Chip color="mint" className="!text-[10px]"><Icon name="checkCircle" size={10}/>Active</Chip>}
+                    {!hasProvKey&&<Chip color={isActive?'coral':'amber'} className="!text-[10px]"><Icon name="warn" size={10}/>API Missing</Chip>}
+                    {!isActive&&hasProvKey&&<Chip color="sky" className="!text-[10px]">Key saved</Chip>}
                   </div>
                   <div className="text-[11px] text-mut mt-1 font-mono truncate">{p.baseUrl||'https://generativelanguage.googleapis.com'} · {p.model||'default model'}</div>
-                  <div className="text-[11px] text-mut mt-0.5">{p.apiKey?`Active for this session (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'Not set for this session — click Edit to enter your key'}</div>
+                  <div className="text-[11px] mt-0.5" style={!hasProvKey&&isActive?{color:'var(--coral-t)'}:undefined}>
+                    {hasProvKey?`Active for this session (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'API Missing — click Edit to enter your key'}
+                  </div>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  {!isActive&&<Btn size="sm" variant="p" onClick={()=>{saveAiCfg({...aiCfg,activeId:p.id});toast(p.name+' set as active AI provider.','success');}}>Use</Btn>}
+                  {!isActive&&<Btn size="sm" variant="p" onClick={()=>{saveAiCfg({...aiCfg,activeId:p.id});toast(hasProvKey?p.name+' set as active AI provider.':p.name+' selected — API Missing, click Edit to add its key.',hasProvKey?'success':'info');}}>Use</Btn>}
                   <Btn size="sm" variant="s" loading={testingId===p.id} onClick={()=>testProvider(p)}>Test</Btn>
                   <Btn size="sm" variant="s" icon="pencil" onClick={()=>startEdit(p)}>Edit</Btn>
                   {p.id!=='gemini-default'&&<Btn size="sm" variant="ghost" icon="trash" onClick={()=>{
@@ -5810,31 +5983,63 @@ function SettingsPage(){
           </div>;
         })}
       </div>
-      {!addingProv
-        ?<Btn size="sm" variant="s" icon="plus" onClick={()=>setAddingProv(true)}>Add custom API provider</Btn>
-        :<form onSubmit={addCustomProvider} className="rounded-xl border border-line2 bg-surface2 p-4 space-y-3">
-          <div className="flex items-center justify-between"><span className="text-sm font-semibold">Add custom API provider</span><IBtn icon="x" label="Cancel" onClick={()=>setAddingProv(false)}/></div>
-          <div className="grid sm:grid-cols-2 gap-3">
-            <Field label="Provider name"><input className="inp" value={newProv.name} onChange={e=>setNewProv(f=>({...f,name:e.target.value}))} placeholder="OpenAI / OpenRouter / Groq / Custom"/></Field>
-            <Field label="API format"><select className="inp" value={newProv.type} onChange={e=>setNewProv(f=>({...f,type:e.target.value}))}>
-              <option value="openai-compatible">OpenAI-compatible (/chat/completions)</option>
-              <option value="gemini">Gemini</option>
-              <option value="anthropic">Anthropic (/messages)</option>
-            </select></Field>
+      <div className="flex flex-wrap items-center gap-2">
+        {!addingProv&&<Btn size="sm" variant="s" icon="plus" onClick={()=>setAddingProv(true)}>Add custom API provider</Btn>}
+        <Btn size="sm" variant={guideOpen?'p':'s'} icon="bookOpen" onClick={()=>setGuideOpen(o=>!o)}>
+          {guideOpen?'Hide API Setup Guide':'How to get an API key (All Platforms Guide)'}
+        </Btn>
+      </div>
+      {addingProv&&<form onSubmit={addCustomProvider} className="mt-3 rounded-xl border border-line2 bg-surface2 p-4 space-y-3">
+        <div className="flex items-center justify-between"><span className="text-sm font-semibold">Add custom API provider</span><IBtn icon="x" label="Cancel" onClick={()=>setAddingProv(false)}/></div>
+        <div className="grid sm:grid-cols-2 gap-3">
+          <Field label="Provider name"><input className="inp" value={newProv.name} onChange={e=>setNewProv(f=>({...f,name:e.target.value}))} placeholder="OpenAI / OpenRouter / Groq / Custom"/></Field>
+          <Field label="API format"><select className="inp" value={newProv.type} onChange={e=>setNewProv(f=>({...f,type:e.target.value}))}>
+            <option value="openai-compatible">OpenAI-compatible (/chat/completions)</option>
+            <option value="gemini">Gemini</option>
+            <option value="anthropic">Anthropic (/messages)</option>
+          </select></Field>
+        </div>
+        <div className="grid sm:grid-cols-2 gap-3">
+          <Field label="Provider URL"><input className="inp" value={newProv.baseUrl} onChange={e=>setNewProv(f=>({...f,baseUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
+          <Field label="Model name"><input className="inp" value={newProv.model} onChange={e=>setNewProv(f=>({...f,model:e.target.value}))} placeholder={newProv.type==='gemini'?'gemini-4-hydrogen':'gpt-4o-mini'}/></Field>
+        </div>
+        <Field label="API Key"><div className="relative">
+          <input className="inp !pr-10" type={showNewKey?'text':'password'} value={newProv.apiKey} onChange={e=>setNewProv(f=>({...f,apiKey:e.target.value}))} placeholder="Enter your provider API key"/>
+          <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowNewKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showNewKey?'eyeOff':'eye'} size={15}/></button>
+        </div></Field>
+        <div className="flex gap-2">
+          <Btn type="submit" size="sm" variant="p" icon="plus">Save & activate provider</Btn>
+          <Btn type="button" size="sm" variant="ghost" onClick={()=>setAddingProv(false)}>Cancel</Btn>
+        </div>
+      </form>}
+      {guideOpen&&<div ref={guideRef} className="mt-4 rounded-xl border border-line2 bg-surface2 p-4 space-y-3 pop-in">
+        <div className="flex items-start justify-between gap-2 flex-wrap">
+          <div>
+            <h4 className="font-display font-semibold text-sm flex items-center gap-1.5"><Icon name="bulb" size={15} className="text-amber"/>Step-by-Step Guide: Get Your Own API Key</h4>
+            <p className="text-xs text-mut mt-0.5">Pick any platform below, copy your key from its official console, and paste it here (encrypted locally per account — never sent to git or shared).</p>
           </div>
-          <div className="grid sm:grid-cols-2 gap-3">
-            <Field label="Provider URL"><input className="inp" value={newProv.baseUrl} onChange={e=>setNewProv(f=>({...f,baseUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
-            <Field label="Model name"><input className="inp" value={newProv.model} onChange={e=>setNewProv(f=>({...f,model:e.target.value}))} placeholder={newProv.type==='gemini'?'gemini-4-hydrogen':'gpt-4o-mini'}/></Field>
-          </div>
-          <Field label="API Key"><div className="relative">
-            <input className="inp !pr-10" type={showNewKey?'text':'password'} value={newProv.apiKey} onChange={e=>setNewProv(f=>({...f,apiKey:e.target.value}))} placeholder="Enter your provider API key"/>
-            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowNewKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showNewKey?'eyeOff':'eye'} size={15}/></button>
-          </div></Field>
-          <div className="flex gap-2">
-            <Btn type="submit" size="sm" variant="p" icon="plus">Save & activate provider</Btn>
-            <Btn type="button" size="sm" variant="ghost" onClick={()=>setAddingProv(false)}>Cancel</Btn>
-          </div>
-        </form>}
+        </div>
+        <div className="space-y-2.5">
+          {API_GUIDES.map(g=><div key={g.id} className="rounded-xl border border-line bg-surface p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="font-semibold text-xs sm:text-sm">{g.name}</span>
+                <Chip color={g.badgeColor} className="!text-[9px]">{g.badge}</Chip>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <a href={g.url} target="_blank" rel="noopener noreferrer" className="text-[11px] font-semibold text-violet hover:underline px-2 py-1 rounded-lg border border-line bg-surface2">Get key ↗</a>
+                <Btn size="sm" variant="s" onClick={()=>applyPreset(g)}>{g.id==='gemini-default'?'Edit Gemini':'Use preset'}</Btn>
+              </div>
+            </div>
+            <ol className="space-y-1 text-xs text-mut list-decimal list-inside">
+              {g.steps.map((st,i)=><li key={i} className="leading-relaxed">{st}</li>)}
+            </ol>
+            <div className="text-[10px] font-mono text-mut bg-surface2 rounded-lg px-2.5 py-1.5 border border-line truncate">
+              URL: {g.baseUrl} · Model: {g.model}
+            </div>
+          </div>)}
+        </div>
+      </div>}
     </Section>
     <Section icon="cloud" title="Sync & Cloud" sub="Signed-in accounts sync live across every device with Firebase Auth and Firestore Realtime.">
       <div className="rounded-xl border border-line bg-surface2 p-4 mb-4 space-y-1.5 text-xs">
@@ -5865,11 +6070,13 @@ function SettingsPage(){
 
 /* ================= AUTH PAGES ================= */
 function AuthFrame({children,title,sub,wide}){
+  const{nav,session}=useApp();
+  const target=(session&&!session.requiresVerification&&!session.requiresGoogleOnboarding)?'/app/dashboard':'/landing';
   return <div className="h-full overflow-y-auto mesh grain relative bg-bg text-ink">
     <div className="blob w-[420px] h-[420px]" style={{background:hexA(PALETTE.violet,0.16),top:'-10%',left:'-8%'}}/>
     <div className="blob w-[360px] h-[360px]" style={{background:hexA(PALETTE.cyan,0.12),bottom:'-10%',right:'-6%',animationDelay:'-7s'}}/>
     <div className="relative min-h-full flex flex-col items-center justify-center px-4 py-10">
-      <button onClick={()=>{location.hash='#/landing';}} className="mb-6 focus-ring rounded-xl"><Logo size={30} light/></button>
+      <button onClick={()=>nav(target)} className="mb-6 focus-ring rounded-xl"><Logo size={30} light/></button>
       <div className={cls('card w-full p-6 sm:p-8 pop-in',wide?'max-w-2xl':'max-w-md')}>
         <h1 className="font-display font-bold text-2xl mb-1">{title}</h1>
         <p className="text-sm text-mut mb-6">{sub}</p>{children}</div>
@@ -5924,7 +6131,7 @@ function LoginPage(){
 }
 function RegisterPage(){
   const{nav,toast,afterAuth}=useApp();
-  const[form,setForm]=useState({name:'',email:'',password:'',confirm:'',university:'NUTECH',degree:'BS AI',semester:1,learning_style:'Visual',apiKey:'',useCustomApi:false,providerName:'',providerType:'openai-compatible',providerUrl:'',providerModel:''});
+  const[form,setForm]=useState({name:'',email:'',password:'',confirm:'',university:'NUTECH',degree:'BS AI',semester:1,learning_style:'Visual',apiKey:'',skipApi:false,useCustomApi:false,providerName:'',providerType:'openai-compatible',providerUrl:'',providerModel:''});
   const[showKey,setShowKey]=useState(false);const[err,setErr]=useState({});const[busy,setBusy]=useState(false);const[gBusy,setGBusy]=useState(false);
   const strength=form.password.length>=12&&/\d/.test(form.password)&&/[A-Z]/.test(form.password)?3:form.password.length>=8?2:form.password.length>0?1:0;
   const submit=async(e)=>{e.preventDefault();const errs={};
@@ -5933,12 +6140,15 @@ function RegisterPage(){
     if(form.password.length<8)errs.password='At least 8 characters.';
     if(form.confirm!==form.password)errs.confirm='Passwords do not match.';
     if(!form.university.trim())errs.university='Where do you study?';
-    if(form.useCustomApi&&!/^https:\/\/\S+/i.test(form.providerUrl.trim()))errs.providerUrl='Provider URL must start with https://';
-    if(!form.apiKey.trim()||form.apiKey.trim().length<8)errs.apiKey='Enter your API key (we do not provide one).';
+    if(!form.skipApi){
+      if(form.useCustomApi&&!/^https:\/\/\S+/i.test(form.providerUrl.trim()))errs.providerUrl='Provider URL must start with https://';
+      if(!form.apiKey.trim()||form.apiKey.trim().length<8)errs.apiKey='Enter your API key or click "Add API Later".';
+    }
     if(Object.keys(errs).length){setErr(errs);return;}
     setBusy(true);setErr({});
     try{
-      const sess=await store.registerFirebase(form);
+      const payload=form.skipApi?{...form,apiKey:'',useCustomApi:false}:form;
+      const sess=await store.registerFirebase(payload);
       afterAuth(sess);
       toast('Verification link sent to your email — open it to verify your account.','success');
       nav('/verify',sess.verifyInfo);
@@ -5952,7 +6162,7 @@ function RegisterPage(){
     }
     catch(ex){setErr({email:ex.message});}
     setGBusy(false);};
-  return <AuthFrame title="Create your account" sub="Fresh workspace, email verification link, your own API key, and live sync across devices." wide>
+  return <AuthFrame title="Create your account" sub="Fresh workspace, email verification link, your own API key (or add later), and live sync across devices." wide>
     <form onSubmit={submit} className="space-y-4">
       <div className="grid sm:grid-cols-2 gap-4">
         <Field label="Full name" error={err.name}><input className={cls('inp',err.name&&'inp-err')} value={form.name} onChange={e=>setForm(f=>({...f,name:e.target.value}))} placeholder="Ayesha Khan" autoFocus/></Field>
@@ -5977,21 +6187,30 @@ function RegisterPage(){
       </div>
       <div className="rounded-xl border border-line bg-surface2 p-4 space-y-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-2 text-xs font-semibold"><Icon name="key" size={14} className="text-violet"/>{form.useCustomApi?'Custom API Provider':'Gemini API Key (Default)'}</div>
-          <button type="button" className="text-[11px] font-semibold text-violet hover:underline" onClick={()=>setForm(f=>({...f,useCustomApi:!f.useCustomApi}))}>
-            {form.useCustomApi?'Use default Gemini key':'Use custom provider URL'}
-          </button>
-        </div>
-        {form.useCustomApi&&<div className="grid sm:grid-cols-2 gap-3">
-          <Field label="Provider name"><input className="inp" value={form.providerName} onChange={e=>setForm(f=>({...f,providerName:e.target.value}))} placeholder="OpenAI / OpenRouter / Groq"/></Field>
-          <Field label="Provider URL" error={err.providerUrl}><input className={cls('inp',err.providerUrl&&'inp-err')} value={form.providerUrl} onChange={e=>setForm(f=>({...f,providerUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
-        </div>}
-        <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key. Enter your own key (default Gemini style: AQ.Ab8RN6...).">
-          <div className="relative">
-            <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste your provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
-            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
+          <div className="flex items-center gap-2 text-xs font-semibold"><Icon name="key" size={14} className="text-violet"/>{form.skipApi?'API Key Skipped (Add Later)':form.useCustomApi?'Custom API Provider':'Gemini API Key (Default)'}</div>
+          <div className="flex items-center gap-3 flex-wrap">
+            {!form.skipApi&&<button type="button" className="text-[11px] font-semibold text-violet hover:underline" onClick={()=>setForm(f=>({...f,useCustomApi:!f.useCustomApi}))}>
+              {form.useCustomApi?'Use default Gemini key':'Use custom provider URL'}
+            </button>}
+            <button type="button" className={cls('px-2.5 py-1 rounded-lg border text-[11px] font-semibold transition-colors',form.skipApi?'border-violet bg-violet/12 text-violet':'border-line bg-surface hover:border-violet text-mut hover:text-violet')} onClick={()=>{setForm(f=>({...f,skipApi:!f.skipApi}));setErr(er=>({...er,apiKey:'',providerUrl:''}));}}>
+              {form.skipApi?'Add API key now':'Add API Later'}
+            </button>
           </div>
-        </Field>
+        </div>
+        {form.skipApi
+          ?<p className="text-xs text-mut leading-relaxed">You can skip adding an API key for now and add one anytime later inside <b>Settings → AI & Custom API Providers</b> (along with our step-by-step guide for all platforms). Until then, AI features will show <b>API Missing</b>.</p>
+          :<>
+            {form.useCustomApi&&<div className="grid sm:grid-cols-2 gap-3">
+              <Field label="Provider name"><input className="inp" value={form.providerName} onChange={e=>setForm(f=>({...f,providerName:e.target.value}))} placeholder="OpenAI / OpenRouter / Groq"/></Field>
+              <Field label="Provider URL" error={err.providerUrl}><input className={cls('inp',err.providerUrl&&'inp-err')} value={form.providerUrl} onChange={e=>setForm(f=>({...f,providerUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
+            </div>}
+            <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key. Enter yours or click Add API Later above.">
+              <div className="relative">
+                <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste your provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
+                <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
+              </div>
+            </Field>
+          </>}
       </div>
       <Btn variant="g" size="lg" icon="userPlus" className="w-full" loading={busy} type="submit">Create account & send verification link</Btn>
       <div className="flex items-center gap-3"><div className="flex-1 h-px bg-line"/><span className="text-[10px] text-mut uppercase tracking-wider">or</span><div className="flex-1 h-px bg-line"/></div>
@@ -6288,7 +6507,7 @@ function LandingPage(){
 function GoogleOnboardingModal(){
   const{session,afterAuth,signOut,toast}=useApp();
   const pre=session?.googlePrefill||{};
-  const[form,setForm]=useState({name:pre.name||'',university:'NUTECH',degree:'BS AI',semester:1,password:'',confirm:'',apiKey:'',useCustomApi:false,providerName:'',providerUrl:''});
+  const[form,setForm]=useState({name:pre.name||'',university:'NUTECH',degree:'BS AI',semester:1,password:'',confirm:'',apiKey:'',skipApi:false,useCustomApi:false,providerName:'',providerUrl:''});
   const[showPwd,setShowPwd]=useState(false);const[showKey,setShowKey]=useState(false);
   const[err,setErr]=useState({});const[busy,setBusy]=useState(false);const[allowGoogleOnly,setAllowGoogleOnly]=useState(false);
   const finish=async(setPassword=true)=>{
@@ -6299,14 +6518,17 @@ function GoogleOnboardingModal(){
       if(!form.password||form.password.length<8)errs.password='Password must be at least 8 characters.';
       if(form.confirm!==form.password)errs.confirm='Passwords do not match.';
     }
-    if(form.useCustomApi&&!/^https:\/\/\S+/i.test(form.providerUrl.trim()))errs.providerUrl='Provider URL must start with https://';
-    if(!form.apiKey.trim()||form.apiKey.trim().length<8)errs.apiKey='Enter your API key (we do not provide one).';
+    if(!form.skipApi){
+      if(form.useCustomApi&&!/^https:\/\/\S+/i.test(form.providerUrl.trim()))errs.providerUrl='Provider URL must start with https://';
+      if(!form.apiKey.trim()||form.apiKey.trim().length<8)errs.apiKey='Enter your API key or click "Add API Later".';
+    }
     if(Object.keys(errs).length){setErr(errs);return;}
     setBusy(true);setErr({});
     try{
-      const sess=await store.completeGoogleOnboarding({...form,setPassword});
+      const payload=form.skipApi?{...form,apiKey:'',useCustomApi:false}:form;
+      const sess=await store.completeGoogleOnboarding({...payload,setPassword});
       afterAuth(sess);
-      toast(setPassword?'Account setup saved! You can sign in with Google or Email & Password.':'Profile & API key saved with Google sign-in.','success');
+      toast(setPassword?'Account setup saved! You can sign in with Google or Email & Password.':'Profile & workspace saved with Google sign-in.','success');
     }catch(ex){
       if(/Enable Email\/Password/i.test(ex.message))setAllowGoogleOnly(true);
       setErr({submit:ex.message});
@@ -6346,20 +6568,29 @@ function GoogleOnboardingModal(){
         <Field label="Confirm password" error={err.confirm}><input className={cls('inp',err.confirm&&'inp-err')} type="password" value={form.confirm} onChange={e=>setForm(f=>({...f,confirm:e.target.value}))} placeholder="Repeat password"/></Field>
       </div>
       <div className="rounded-xl border border-line bg-surface2 p-3.5 space-y-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold flex items-center gap-1.5"><Icon name="key" size={13} className="text-violet"/>{form.useCustomApi?'Custom API Provider':'Gemini API Key (Default)'}</span>
-          <button type="button" className="text-[11px] font-semibold text-violet hover:underline" onClick={()=>setForm(f=>({...f,useCustomApi:!f.useCustomApi}))}>{form.useCustomApi?'Use default Gemini':'Use custom URL'}</button>
-        </div>
-        {form.useCustomApi&&<div className="grid sm:grid-cols-2 gap-2.5">
-          <Field label="Provider name"><input className="inp" value={form.providerName} onChange={e=>setForm(f=>({...f,providerName:e.target.value}))} placeholder="OpenAI / Groq / Custom"/></Field>
-          <Field label="Provider URL" error={err.providerUrl}><input className={cls('inp',err.providerUrl&&'inp-err')} value={form.providerUrl} onChange={e=>setForm(f=>({...f,providerUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
-        </div>}
-        <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key (default Gemini style: AQ.Ab8RN6...).">
-          <div className="relative">
-            <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
-            <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <span className="text-xs font-semibold flex items-center gap-1.5"><Icon name="key" size={13} className="text-violet"/>{form.skipApi?'API Key Skipped (Add Later)':form.useCustomApi?'Custom API Provider':'Gemini API Key (Default)'}</span>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {!form.skipApi&&<button type="button" className="text-[11px] font-semibold text-violet hover:underline" onClick={()=>setForm(f=>({...f,useCustomApi:!f.useCustomApi}))}>{form.useCustomApi?'Use default Gemini':'Use custom URL'}</button>}
+            <button type="button" className={cls('px-2 py-0.5 rounded-lg border text-[11px] font-semibold transition-colors',form.skipApi?'border-violet bg-violet/12 text-violet':'border-line bg-surface hover:border-violet text-mut hover:text-violet')} onClick={()=>{setForm(f=>({...f,skipApi:!f.skipApi}));setErr(er=>({...er,apiKey:'',providerUrl:''}));}}>
+              {form.skipApi?'Add key now':'Add API Later'}
+            </button>
           </div>
-        </Field>
+        </div>
+        {form.skipApi
+          ?<p className="text-xs text-mut leading-relaxed">Skipped for now — you can add an API key anytime later in Settings (with our all-platform setup guide).</p>
+          :<>
+            {form.useCustomApi&&<div className="grid sm:grid-cols-2 gap-2.5">
+              <Field label="Provider name"><input className="inp" value={form.providerName} onChange={e=>setForm(f=>({...f,providerName:e.target.value}))} placeholder="OpenAI / Groq / Custom"/></Field>
+              <Field label="Provider URL" error={err.providerUrl}><input className={cls('inp',err.providerUrl&&'inp-err')} value={form.providerUrl} onChange={e=>setForm(f=>({...f,providerUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>
+            </div>}
+            <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key, or click Add API Later above.">
+              <div className="relative">
+                <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
+                <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
+              </div>
+            </Field>
+          </>}
       </div>
       {err.submit&&<p className="text-xs font-medium" style={{color:'var(--coral-t)'}}>{err.submit}</p>}
     </div>
@@ -6376,10 +6607,87 @@ function App(){
   const[keyModal,setKeyModal]=useState(false);
   const[settingsTick,setSettingsTick]=useState(0);
   const[sysDark,setSysDark]=useState(()=>matchMedia('(prefers-color-scheme: dark)').matches);
+  const stepRef=useRef(typeof window.history.state?.__lyStep==='number'?window.history.state.__lyStep:0);
+  const routeRef=useRef(route);
+  const lastDashBackRef=useRef(0);
+  const exitingRef=useRef(false);
+  useEffect(()=>{routeRef.current=route;},[route]);
+  const toast=useCallback((msg,type='success',action)=>{const id=uuid();
+    setToasts(ts=>[...ts.slice(-3),{id,msg,type,action}]);
+    setTimeout(()=>setToasts(ts=>ts.filter(t=>t.id!==id)),action?6500:4200);},[]);
+  const dismiss=useCallback(id=>setToasts(ts=>ts.filter(t=>t.id!==id)),[]);
+  const syncRouteState=useCallback((path,replace=false,extraState={})=>{
+    const target=path.startsWith('/')?path:'/'+path;
+    const h='#'+target;
+    if(replace){
+      const curStep=typeof window.history.state?.__lyStep==='number'?window.history.state.__lyStep:stepRef.current;
+      stepRef.current=curStep;
+      window.history.replaceState({__lyPath:target,__lyStep:curStep,...extraState},'',h);
+    }else{
+      const nextStep=Math.max(stepRef.current,typeof window.history.state?.__lyStep==='number'?window.history.state.__lyStep:0)+1;
+      stepRef.current=nextStep;
+      window.history.pushState({__lyPath:target,__lyStep:nextStep,...extraState},'',h);
+    }
+    const next={path:target,full:target};
+    routeRef.current=next;
+    setRoute(next);
+  },[]);
   useEffect(()=>{const mq=matchMedia('(prefers-color-scheme: dark)');const h=e=>setSysDark(e.matches);mq.addEventListener('change',h);return()=>mq.removeEventListener('change',h);},[]);
-  useEffect(()=>{const h=()=>setRoute(parseHash());window.addEventListener('hashchange',h);
+  useEffect(()=>{
+    const onPop=(e)=>{
+      if(exitingRef.current)return;
+      const prevPath=routeRef.current?.path||'';
+      const prevStep=stepRef.current||0;
+      const st=e.state||{};
+      const next=parseHash();
+      const nextStep=typeof st.__lyStep==='number'?st.__lyStep:0;
+      const isBackFromDash=prevPath==='/app/dashboard'&&(st.__lyDashBase||nextStep<prevStep);
+      if(isBackFromDash){
+        const now=Date.now();
+        if(now-lastDashBackRef.current<=2500){
+          lastDashBackRef.current=0;
+          exitingRef.current=true;
+          const backDelta=-(Math.max(0,nextStep)+1);
+          try{window.history.go(backDelta);}catch(_){}
+          try{
+            if(window.matchMedia('(display-mode: standalone)').matches||window.navigator.standalone)window.close();
+          }catch(_){}
+          setTimeout(()=>{
+            if(exitingRef.current){
+              exitingRef.current=false;
+              try{window.close();}catch(_){}
+              toast('Press phone Home or close this tab to exit.','info');
+            }
+          },320);
+          return;
+        }
+        lastDashBackRef.current=now;
+        const guardStep=Math.max(1,prevStep);
+        stepRef.current=guardStep;
+        window.history.pushState({__lyPath:'/app/dashboard',__lyDashGuard:true,__lyStep:guardStep},'','#/app/dashboard');
+        const keepDash={path:'/app/dashboard',full:'/app/dashboard'};
+        routeRef.current=keepDash;
+        setRoute(keepDash);
+        toast('Press Back again to exit','info');
+        return;
+      }
+      stepRef.current=nextStep;
+      routeRef.current=next;
+      setRoute(next);
+    };
+    const onHash=()=>{
+      if(exitingRef.current)return;
+      const next=parseHash();
+      if(next.path!==routeRef.current?.path){
+        routeRef.current=next;
+        setRoute(next);
+      }
+    };
+    window.addEventListener('popstate',onPop);
+    window.addEventListener('hashchange',onHash);
     (async()=>{const sess=await store.init();if(sess)setSession(sess);setBooted(true);})();
-    return()=>window.removeEventListener('hashchange',h);},[]);
+    return()=>{window.removeEventListener('popstate',onPop);window.removeEventListener('hashchange',onHash);};
+  },[toast]);
   const settingsRows=useRows('user_settings');const profiles=useRows('profiles');
   const settings=useMemo(()=>({...DEFAULT_SETTINGS,...(settingsRows[0]||{})}),[settingsRows,settingsTick]);
   const profile=profiles[0]||null;
@@ -6388,29 +6696,44 @@ function App(){
     document.documentElement.setAttribute('data-motion',settings.reduced_motion?'reduce':'full');
     document.querySelector('meta[name=theme-color]')?.setAttribute('content',eff==='dark'?'#0A0D1C':'#F4F5FC');},[settings.theme,settings.reduced_motion,sysDark]);
   useEffect(()=>{Sound.configure(settings.sound,settings.volume);},[settings.sound,settings.volume]);
-  const nav=useCallback((path,intentData)=>{if(intentData)setIntent(intentData);location.hash='#'+path;},[]);
-  const toast=useCallback((msg,type='success',action)=>{const id=uuid();
-    setToasts(ts=>[...ts.slice(-3),{id,msg,type,action}]);
-    setTimeout(()=>setToasts(ts=>ts.filter(t=>t.id!==id)),action?6500:4200);},[]);
-  const dismiss=useCallback(id=>setToasts(ts=>ts.filter(t=>t.id!==id)),[]);
+  const nav=useCallback((path,intentData)=>{
+    if(intentData)setIntent(intentData);
+    const target=path.startsWith('/')?path:'/'+path;
+    if(target===routeRef.current?.path)return;
+    syncRouteState(target,false,target==='/app/dashboard'?{__lyDashGuard:true}:{});
+  },[syncRouteState]);
   const updateSettings=useCallback((patch)=>{const row=store.list('user_settings')[0];
     if(row)store.update('user_settings',row.id,patch);
     else if(store.uid)store.insert('user_settings',{id:store.uid,...DEFAULT_SETTINGS,...patch});
     setSettingsTick(t=>t+1);},[]);
   const toggleTheme=useCallback(()=>{const order=['dark','light','system'];const cur=(store.list('user_settings')[0]||DEFAULT_SETTINGS).theme;
     updateSettings({theme:order[(order.indexOf(cur)+1)%3]});},[updateSettings]);
-  const afterAuth=useCallback((sess)=>{setSession(sess);if(!sess?.requiresVerification&&!sess?.requiresGoogleOnboarding)nav('/app/dashboard');},[nav]);
-  const signOut=useCallback(async()=>{TTS.stop();await store.signOut();setSession(null);setIntent(null);nav('/landing');toast('Signed out — caches and channels cleared.','info');},[nav,toast]);
+  const armDashRoot=useCallback(()=>{
+    const baseStep=typeof window.history.state?.__lyStep==='number'?window.history.state.__lyStep:stepRef.current;
+    window.history.replaceState({__lyPath:'/app/dashboard',__lyDashBase:true,__lyStep:baseStep},'','#/app/dashboard');
+    const guardStep=baseStep+1;
+    stepRef.current=guardStep;
+    window.history.pushState({__lyPath:'/app/dashboard',__lyDashGuard:true,__lyStep:guardStep},'','#/app/dashboard');
+    const dash={path:'/app/dashboard',full:'/app/dashboard'};
+    routeRef.current=dash;
+    setRoute(dash);
+  },[]);
+  const afterAuth=useCallback((sess)=>{
+    setSession(sess);
+    if(!sess?.requiresVerification&&!sess?.requiresGoogleOnboarding)armDashRoot();
+  },[armDashRoot]);
+  const signOut=useCallback(async()=>{TTS.stop();await store.signOut();setSession(null);setIntent(null);syncRouteState('/landing',true);toast('Signed out — caches and channels cleared.','info');},[syncRouteState,toast]);
   const clearIntent=useCallback(()=>setIntent(null),[]);
   const openKeyModal=useCallback(()=>setKeyModal(true),[]);
   useEffect(()=>{if(!booted)return;
     if(session?.requiresGoogleOnboarding)return;
-    if(session?.requiresVerification){if(route.path!=='/verify')nav('/verify');return;}
-    if(route.path==='/verify'&&!session){nav('/login');return;}
-    if(route.path.startsWith('/app')&&!session)nav('/login');
-    if((route.path==='/login'||route.path==='/register'||route.path==='/verify')&&session&&!session.requiresVerification)nav('/app/dashboard');
-    if(route.path==='/'||route.path==='')nav(session?'/app/dashboard':'/landing');
-  },[route.path,session,booted]);
+    if(session?.requiresVerification){if(route.path!=='/verify')syncRouteState('/verify',true);return;}
+    if(route.path==='/verify'&&!session){syncRouteState('/login',true);return;}
+    if(route.path.startsWith('/app')&&!session){syncRouteState('/login',true);return;}
+    if((route.path==='/login'||route.path==='/register'||route.path==='/verify')&&session&&!session.requiresVerification){armDashRoot();return;}
+    if(route.path==='/'||route.path===''){session?armDashRoot():syncRouteState('/landing',true);return;}
+    if(route.path==='/app/dashboard'&&session&&!window.history.state?.__lyDashGuard&&!window.history.state?.__lyDashBase){armDashRoot();}
+  },[route.path,session,booted,syncRouteState,armDashRoot]);
   const ctx={route,nav,session,profile,settings,updateSettings,toggleTheme,toast,intent,clearIntent,afterAuth,signOut,openKeyModal};
   if(!booted)return <div className="h-full flex flex-col items-center justify-center gap-4 bg-bg">
     <Logo size={34} light/><Icon name="loader" size={20} className="spin text-violet"/></div>;

@@ -151,12 +151,21 @@ service cloud.firestore {
     function isValidDocument(data, userId, docId) {
       return hasBaseFields(data, userId, docId)
         && data.keys().hasAll(['id', 'user_id', 'name', 'kind', 'size_bytes', 'page_count', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'user_id', 'name', 'kind', 'size_bytes', 'page_count', 'storage_path', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'name', 'kind', 'size_bytes', 'page_count', 'storage_path', 'summary', 'concepts', 'study_questions', 'topics', 'analyzed_at', 'analysis_source', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 240
         && data.kind is string && data.kind.size() >= 1 && data.kind.size() <= 24
         && data.size_bytes is number && data.size_bytes >= 0 && data.size_bytes <= 20000000
         && data.page_count is number && data.page_count >= 0 && data.page_count <= 2000
-        && isOptStr(data, 'storage_path', 512);
+        && isOptStr(data, 'storage_path', 512)
+        && isOptStr(data, 'summary', 16000)
+        && isOptList(data, 'concepts', 30)
+        && (!('concepts' in data) || data.concepts == null || data.concepts.size() == 0 || data.concepts[0] is map)
+        && isOptList(data, 'study_questions', 20)
+        && (!('study_questions' in data) || data.study_questions == null || data.study_questions.size() == 0 || data.study_questions[0] is string)
+        && isOptList(data, 'topics', 20)
+        && (!('topics' in data) || data.topics == null || data.topics.size() == 0 || data.topics[0] is string)
+        && isOptStr(data, 'analyzed_at', 40)
+        && (!('analysis_source' in data) || data.analysis_source == null || (data.analysis_source is string && data.analysis_source in ['ai', 'extracted', 'pending']));
     }
 
     function isValidDocumentChunk(data, userId, docId) {
@@ -377,7 +386,7 @@ service cloud.firestore {
         allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
         allow create: if isOwner(userId) && isValidDocument(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isOwner(userId) && isValidId(docId) && isValidDocument(incoming(), userId, docId) && hasImmutableBase()
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storage_path', 'updated_at', 'updatedAt']);
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'storage_path', 'summary', 'concepts', 'study_questions', 'topics', 'analyzed_at', 'analysis_source', 'updated_at', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(docId);
       }
 
