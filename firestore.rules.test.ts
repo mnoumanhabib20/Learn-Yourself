@@ -16,8 +16,9 @@ const dirtyDozenAssertions = [
   { name: '8. Action-based update key allowlists (affectedKeys)', check: () => rulesSource.includes('incoming().diff(existing()).affectedKeys().hasOnly(') },
   { name: '9. Bounded array checks enforced', check: () => rulesSource.includes('nodes.size() <= 200') && rulesSource.includes("isOptList(data, 'topics', 100)") && rulesSource.includes("isOptList(data, 'concepts', 30)") && rulesSource.includes("isOptList(data, 'study_questions', 20)") },
   { name: '10. PII email strictly isolated to /users/{userId}', check: () => rulesSource.includes('match /users/{userId}') && !rulesSource.includes('allow read: if isSignedIn();') },
-  { name: '11. All 17 workspace collections explicitly matched', check: () => ['profiles','user_settings','subjects','deadlines','documents','document_chunks','quizzes','quiz_questions','quiz_attempts','quiz_answers','learning_progress','mind_maps','chat_conversations','chat_messages','study_activity','mistakes','saved_views'].every(c => rulesSource.includes(`match /${c}/{docId}`)) },
+  { name: '11. All 18 workspace collections explicitly matched', check: () => ['profiles','user_settings','subjects','deadlines','documents','document_chunks','quizzes','quiz_questions','quiz_attempts','quiz_answers','learning_progress','mind_maps','chat_conversations','chat_messages','study_activity','mistakes','saved_views','ai_credentials'].every(c => rulesSource.includes(`match /${c}/{docId}`)) },
   { name: '12. Invalid status/enum values blocked', check: () => rulesSource.includes("in ['todo', 'doing', 'done']") && rulesSource.includes("in ['low', 'medium', 'high']") },
+  { name: '13. Encrypted AI credentials locked to owner active doc', check: () => rulesSource.includes("docId == 'active'") && rulesSource.includes("in ['aes-gcm-pbkdf2', 'b64-fallback']") },
 ];
 
 for (const test of dirtyDozenAssertions) {

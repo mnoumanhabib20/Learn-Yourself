@@ -1106,6 +1106,22 @@ function stripSecretsFromAiConfig(aiCfg){
     }))
   };
 }
+function normalizeAiConfig(aiCfg){
+  const base=aiCfg&&Array.isArray(aiCfg.providers)&&aiCfg.providers.length?aiCfg:DEFAULT_AI_CONFIG;
+  const providers=base.providers.filter(Boolean).map(p=>({
+    id:String(p.id||('custom-'+uuid().slice(0,8))).slice(0,80),
+    name:String(p.name||'Provider').slice(0,120),
+    type:String(p.type||'gemini').slice(0,40),
+    baseUrl:String(p.baseUrl||'').slice(0,300),
+    model:String(p.model||'').slice(0,120),
+    apiKey:typeof p.apiKey==='string'?p.apiKey.trim().slice(0,512):''
+  }));
+  const activeId=providers.some(p=>p.id===base.activeId)?base.activeId:(providers[0]?.id||'gemini-default');
+  return{activeId,providers};
+}
+function hasAnyAiKey(aiCfg){
+  return !!(aiCfg&&Array.isArray(aiCfg.providers)&&aiCfg.providers.some(p=>p&&typeof p.apiKey==='string'&&p.apiKey.trim().length>=8));
+}
 const TABLE_ALLOWED_KEYS={
   profiles:['id','user_id','name','university','degree','semester','learning_style','avatar_url','demo','verified','verified_at','created_at','updated_at'],
   user_settings:['id','user_id','theme','sound','volume','level','tts_rate','tts_pitch','reduced_motion','demo_banner_hidden','cloud','ai_config','created_at','updated_at'],
@@ -1175,8 +1191,55 @@ const KeyVault=(()=>{
     }
   };
 })();
+const CloudCredCrypto=(()=>{
+  const b64=(buf)=>{
+    const bytes=buf instanceof Uint8Array?buf:new Uint8Array(buf);
+    let bin='';for(let i=0;i<bytes.length;i++)bin+=String.fromCharCode(bytes[i]);
+    return btoa(bin);
+  };
+  const unb64=(str)=>Uint8Array.from(atob(str),c=>c.charCodeAt(0));
+  const utf8Enc=new TextEncoder();
+  const utf8Dec=new TextDecoder();
+  const projId='caramel-case-ndrm3';
+  async function deriveAesKey(u,saltBytes){
+    const raw=utf8Enc.encode('learnyourself-cloud-cred::'+u+'::'+projId);
+    const mat=await crypto.subtle.importKey('raw',raw,'PBKDF2',false,['deriveKey']);
+    return crypto.subtle.deriveKey(
+      {name:'PBKDF2',salt:saltBytes,iterations:100000,hash:'SHA-256'},
+      mat,
+      {name:'AES-GCM',length:256},
+      false,
+      ['encrypt','decrypt']
+    );
+  }
+  return{
+    async encrypt(u,aiCfg){
+      const payload=JSON.stringify(normalizeAiConfig(aiCfg));
+      if(window.crypto?.subtle){
+        const salt=crypto.getRandomValues(new Uint8Array(16));
+        const iv=crypto.getRandomValues(new Uint8Array(12));
+        const key=await deriveAesKey(u,salt);
+        const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv},key,utf8Enc.encode(payload));
+        return{v:1,alg:'aes-gcm-pbkdf2',salt:b64(salt),iv:b64(iv),ciphertext:b64(ct)};
+      }
+      return{v:1,alg:'b64-fallback',salt:'',iv:'',ciphertext:b64(utf8Enc.encode(payload))};
+    },
+    async decrypt(u,doc){
+      if(!doc||!doc.ciphertext)return null;
+      if(doc.alg==='aes-gcm-pbkdf2'&&window.crypto?.subtle&&doc.salt&&doc.iv){
+        const key=await deriveAesKey(u,unb64(doc.salt));
+        const pt=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(doc.iv)},key,unb64(doc.ciphertext));
+        return normalizeAiConfig(JSON.parse(utf8Dec.decode(pt)));
+      }
+      if(doc.alg==='b64-fallback'){
+        return normalizeAiConfig(JSON.parse(utf8Dec.decode(unb64(doc.ciphertext))));
+      }
+      return null;
+    }
+  };
+})();
 const store=(()=>{
-  let cache={},uid=null,engine='local',ready=false,unsubs=[],authUser=null,pendingVerify=null;
+  let cache={},uid=null,engine='local',ready=false,unsubs=[],authUser=null,pendingVerify=null,syncedCredHash='';
   const subs=new Map();const sessionApiKeys=new Map();let outbox=[];let online=navigator.onLine;let lastSync=null;
   const emit=(t)=>{(subs.get(t)||[]).forEach(fn=>fn());(subs.get('*')||[]).forEach(fn=>fn());};
   const rowKey=(t,id)=>t+':'+id;
@@ -1264,7 +1327,7 @@ const store=(()=>{
       return defaults;
     }
   }
-  function writeLocalUserSettings(u,patchOrRow){
+  function writeLocalUserSettings(u,patchOrRow,opts){
     const targetUid=resolveActiveUid(u);
     if(!targetUid)return safeDefaultUserSettings('local');
     if(patchOrRow&&patchOrRow.ai_config)cacheProviderKeys(targetUid,patchOrRow.ai_config);
@@ -1289,7 +1352,100 @@ const store=(()=>{
       ai_config:hydrateSecretsInAiConfig(targetUid,storable.ai_config)
     };
     cache.user_settings=[hydrated];
+    if(patchOrRow&&patchOrRow.ai_config&&!opts?.skipCloudPush&&(engine==='cloud'||opts?.forceCloudPush)){
+      pushCloudAiCredentials(targetUid,hydrated.ai_config,!!opts?.forceCloudPush).catch(()=>{});
+    }
     return hydrated;
+  }
+  async function applyCloudAiConfig(u,cloudCfg){
+    if(!u||!cloudCfg)return;
+    const normalized=normalizeAiConfig(cloudCfg);
+    const prefix=u+':';
+    Array.from(sessionApiKeys.keys()).forEach(k=>{if(k.startsWith(prefix))sessionApiKeys.delete(k);});
+    normalized.providers.forEach(p=>{
+      if(p&&p.id&&p.apiKey&&p.apiKey.trim())sessionApiKeys.set(u+':'+p.id,p.apiKey.trim());
+    });
+    await KeyVault.save(u,snapshotVaultMap(u));
+    writeLocalUserSettings(u,{cloud:{provider:'firebase'},ai_config:normalized},{skipCloudPush:true});
+    syncedCredHash=JSON.stringify(normalized);
+    emit('user_settings');
+    Bus.post('user_settings');
+  }
+  async function pushCloudAiCredentials(u,aiCfg,force=false){
+    if(!u||!FB.db||!FB.mods?.fsMod)return;
+    if(FB.auth?.currentUser?.uid!==u)return;
+    const normalized=normalizeAiConfig(aiCfg);
+    const hash=JSON.stringify(normalized);
+    if(!force&&hash===syncedCredHash)return;
+    if(!navigator.onLine||!online){
+      await DB.kvSet('pending-cred-'+u,true);
+      return;
+    }
+    const{fsMod}=FB.mods;const db=FB.db;
+    const credRef=fsMod.doc(db,'users',u,'ai_credentials','active');
+    try{
+      const enc=await CloudCredCrypto.encrypt(u,normalized);
+      if(!enc.ciphertext||enc.ciphertext.length>32768)throw new Error('Credential payload too large');
+      const snap=await fsMod.getDoc(credRef);
+      const ts=nowISO();
+      if(!snap.exists()){
+        await fsMod.setDoc(credRef,{
+          id:'active',
+          user_id:u,
+          v:enc.v,
+          alg:enc.alg,
+          salt:enc.salt,
+          iv:enc.iv,
+          ciphertext:enc.ciphertext,
+          created_at:ts,
+          updated_at:ts,
+          createdAt:fsMod.serverTimestamp(),
+          updatedAt:fsMod.serverTimestamp()
+        });
+      }else{
+        await fsMod.updateDoc(credRef,{
+          v:enc.v,
+          alg:enc.alg,
+          salt:enc.salt,
+          iv:enc.iv,
+          ciphertext:enc.ciphertext,
+          updated_at:ts,
+          updatedAt:fsMod.serverTimestamp()
+        });
+      }
+      syncedCredHash=hash;
+      await DB.kvDel('pending-cred-'+u);
+      lastSync=ts;
+      emit('*');
+    }catch(e){
+      if(!navigator.onLine||/unavailable|network|offline|Failed to fetch/i.test(e.message||'')){
+        await DB.kvSet('pending-cred-'+u,true);
+      }else{
+        FB.handleFirestoreError(e,OperationType.WRITE,`users/${u}/ai_credentials/active`);
+      }
+    }
+  }
+  async function pullCloudAiCredentials(u){
+    if(!u||!FB.db||!FB.mods?.fsMod)return;
+    const{fsMod}=FB.mods;const db=FB.db;
+    const credRef=fsMod.doc(db,'users',u,'ai_credentials','active');
+    try{
+      const snap=await fsMod.getDoc(credRef);
+      const localCfg=normalizeAiConfig(readLocalUserSettings(u).ai_config);
+      if(snap.exists()){
+        const dec=await CloudCredCrypto.decrypt(u,snap.data());
+        if(dec&&(hasAnyAiKey(dec)||!hasAnyAiKey(localCfg))){
+          await applyCloudAiConfig(u,dec);
+        }else if(hasAnyAiKey(localCfg)){
+          await pushCloudAiCredentials(u,localCfg,true);
+        }
+      }else if(hasAnyAiKey(localCfg)){
+        await pushCloudAiCredentials(u,localCfg,true);
+      }
+    }catch(e){
+      if(!navigator.onLine||/unavailable|network|offline|Failed to fetch/i.test(e.message||''))return;
+      FB.handleFirestoreError(e,OperationType.GET,`users/${u}/ai_credentials/active`);
+    }
   }
   async function persistPut(t,rows){
     if(t==='user_settings'&&engine==='cloud')return;
@@ -1375,6 +1531,10 @@ const store=(()=>{
   }
   async function flush(){
     if(engine!=='cloud'||!online||!FB.db||!uid)return;
+    const pendingCred=await DB.kvGet('pending-cred-'+uid);
+    if(pendingCred){
+      await pushCloudAiCredentials(uid,readLocalUserSettings(uid).ai_config,true).catch(()=>{});
+    }
     if(!outbox.length)return;
     const q=outbox.slice();outbox=[];await DB.kvSet('outbox-'+uid,outbox);
     await fsBatchWrite(q);
@@ -1404,6 +1564,22 @@ const store=(()=>{
       });
       unsubs.push(unsub);
     });
+    const credRef=fsMod.doc(db,'users',u,'ai_credentials','active');
+    const credUnsub=fsMod.onSnapshot(credRef,async(snap)=>{
+      if(!snap.exists())return;
+      try{
+        const dec=await CloudCredCrypto.decrypt(u,snap.data());
+        if(!dec)return;
+        const hash=JSON.stringify(dec);
+        if(hash!==syncedCredHash){
+          await applyCloudAiConfig(u,dec);
+          lastSync=nowISO();
+        }
+      }catch(_){}
+    },(err)=>{
+      FB.handleFirestoreError(err,OperationType.GET,`users/${u}/ai_credentials/active`);
+    });
+    unsubs.push(credUnsub);
   }
 
   async function ensureUserDocs(user,extraProfile,extraMeta){
@@ -1458,10 +1634,13 @@ const store=(()=>{
     let hasLocalSettings=false;
     try{hasLocalSettings=!!localStorage.getItem('user_settings_'+user.uid);}catch(_){}
     if(!hasLocalSettings||extraMeta?.ai_config){
-      writeLocalUserSettings(user.uid,{
+      const savedLocal=writeLocalUserSettings(user.uid,{
         cloud:{provider:'firebase'},
         ...(extraMeta?.ai_config?{ai_config:extraMeta.ai_config}:{})
-      });
+      },{forceCloudPush:!!extraMeta?.ai_config});
+      if(extraMeta?.ai_config){
+        await pushCloudAiCredentials(user.uid,savedLocal.ai_config,true).catch(()=>{});
+      }
     }else{
       readLocalUserSettings(user.uid);
     }
@@ -1492,6 +1671,7 @@ const store=(()=>{
     }));
     CLOUD_TABLES.forEach((t,i)=>{cache[t]=results[i]||[];});
     await loadVaultKeysFor(u);
+    await pullCloudAiCredentials(u);
     cache.user_settings=[readLocalUserSettings(u)];
     await Promise.all(CLOUD_TABLES.map(t=>persistPut(t,cache[t])));
     lastSync=nowISO();
@@ -1713,7 +1893,8 @@ const store=(()=>{
           updatedAt:fsMod.serverTimestamp()
         });
       }catch(e){FB.handleFirestoreError(e,OperationType.UPDATE,`users/${u.uid}`);}
-      writeLocalUserSettings(u.uid,{cloud:{provider:'firebase'},ai_config:aiCfg});
+      writeLocalUserSettings(u.uid,{cloud:{provider:'firebase'},ai_config:aiCfg},{forceCloudPush:true});
+      await pushCloudAiCredentials(u.uid,aiCfg,true).catch(()=>{});
       return await startFirebaseSession(u);
     },
     async sendFirebaseReset(email){
@@ -1729,6 +1910,7 @@ const store=(()=>{
     async signOut(){
       stopListeners();
       sessionApiKeys.clear();
+      syncedCredHash='';
       try{if(FB.auth&&FB.mods)await FB.mods.authMod.signOut(FB.auth);}catch(_){}
       cache={};uid=null;engine='local';authUser=null;pendingVerify=null;outbox=[];lastSync=null;
       await DB.kvDel('session');emit('*');
@@ -1984,7 +2166,7 @@ function getActiveAiProvider(){
 }
 async function callProviderDirect(provider,body,signal){
   const ownCtrl=!signal?new AbortController():null;
-  const ownTimer=ownCtrl?setTimeout(()=>ownCtrl.abort(new Error('AI request timed out — please retry.')),45000):null;
+  const ownTimer=ownCtrl?setTimeout(()=>ownCtrl.abort(new Error('AI request timed out — please retry.')),60000):null;
   const activeSignal=signal||ownCtrl.signal;
   try{
   const apiKey=String(provider.apiKey||'').trim();
@@ -2004,6 +2186,9 @@ async function callProviderDirect(provider,body,signal){
   if(pType==='gemini'){
     const rawBase=String(provider.baseUrl||'https://generativelanguage.googleapis.com').trim().replace(/\/$/,'');
     if(!/^https:\/\/\S+/i.test(rawBase))throw new Error('Provider URL must start with https://');
+    const isKeyOrQuota=(st,msg)=>st===401||st===429||/API_KEY_INVALID|API key not valid|API key expired|RESOURCE_EXHAUSTED|quota exceeded/i.test(msg||'')||(st===403&&!/model|interactions|thinking|beta/i.test(msg||''));
+    const isTransient=(st,msg)=>st===503||st===502||st===500||/high demand|unavailable|overloaded|try again later|temporarily|capacity|internal error/i.test(msg||'');
+    const sleep=(ms)=>new Promise(r=>setTimeout(r,ms));
     const callGemRest=async(useModel,useJsonMime)=>{
       const url=`${rawBase}/v1beta/models/${encodeURIComponent(useModel)}:generateContent`;
       const payload={
@@ -2034,30 +2219,55 @@ async function callProviderDirect(provider,body,signal){
       });
     };
     let activeModel=model;
-    let res=await callGemRest(activeModel,wantJson);
-    let data=await res.json().catch(()=>({}));
-    if((res.status===404||res.status===400&&/not found|not supported|generateContent/i.test(data?.error?.message||''))&&/^gemini-4-/i.test(activeModel)){
-      const interRes=await callGemInteractions(activeModel,wantJson).catch(()=>null);
+    if(/^gemini-4-/i.test(activeModel)){
+      let interRes=await callGemInteractions(activeModel,wantJson).catch(()=>null);
+      let interData=interRes?await interRes.json().catch(()=>({})):{};
+      let interMsg=interData?.error?.message||'';
+      if(interRes&&!interRes.ok&&isTransient(interRes.status,interMsg)){
+        await sleep(450);
+        interRes=await callGemInteractions(activeModel,wantJson).catch(()=>null);
+        interData=interRes?await interRes.json().catch(()=>({})):{};
+        interMsg=interData?.error?.message||'';
+      }
       if(interRes&&interRes.ok){
-        const interData=await interRes.json().catch(()=>({}));
         const interText=String(interData?.output_text||'').trim();
         if(interText){
           const parsedJson=wantJson?tryParseJson(interText):null;
           return{reply:interText,json:parsedJson,citations:Array.isArray(parsedJson?.citations)?parsedJson.citations:[],follow_ups:Array.isArray(parsedJson?.follow_ups)?parsedJson.follow_ups:[],model:activeModel};
         }
+      }else if(interRes&&isKeyOrQuota(interRes.status,interMsg)){
+        if(interRes.status===429)throw new Error('rate-limited');
+        throw new Error(interMsg||('provider-'+interRes.status));
       }
-      if(activeModel==='gemini-4-hydrogen'){
-        activeModel='gemini-2.5-flash';
-        res=await callGemRest(activeModel,wantJson);
-        data=await res.json().catch(()=>({}));
-      }
+    }
+    let res=await callGemRest(activeModel,wantJson);
+    let data=await res.json().catch(()=>({}));
+    let errMsg=data?.error?.message||'';
+    if(!res.ok&&isTransient(res.status,errMsg)&&!isKeyOrQuota(res.status,errMsg)){
+      await sleep(450);
+      res=await callGemRest(activeModel,wantJson);
+      data=await res.json().catch(()=>({}));
+      errMsg=data?.error?.message||'';
+    }
+    if(!res.ok&&!isKeyOrQuota(res.status,errMsg)&&(res.status===404||isTransient(res.status,errMsg)||(res.status===400&&/not found|not supported|generateContent/i.test(errMsg)))&&/^gemini-4-/i.test(activeModel)){
+      activeModel='gemini-2.5-flash';
+      res=await callGemRest(activeModel,wantJson);
+      data=await res.json().catch(()=>({}));
+      errMsg=data?.error?.message||'';
     }
     if(res.status===400&&wantJson){
       res=await callGemRest(activeModel,false);
       data=await res.json().catch(()=>({}));
+      errMsg=data?.error?.message||'';
+    }
+    if(!res.ok&&isTransient(res.status,errMsg)&&activeModel==='gemini-2.5-flash'){
+      activeModel='gemini-2.0-flash';
+      res=await callGemRest(activeModel,wantJson);
+      data=await res.json().catch(()=>({}));
+      errMsg=data?.error?.message||'';
     }
     if(res.status===429)throw new Error('rate-limited');
-    if(!res.ok)throw new Error(data?.error?.message||('provider-'+res.status));
+    if(!res.ok)throw new Error(errMsg||('provider-'+res.status));
     const reply=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('\n').trim();
     if(!reply)throw new Error('Gemini returned an empty response.');
     const parsedJson=wantJson?tryParseJson(reply):null;
@@ -2122,7 +2332,7 @@ const AI={
     const token=await FB.auth.currentUser.getIdToken();
     const ctrl=new AbortController();
     let timedOut=false;
-    const timer=setTimeout(()=>{timedOut=true;ctrl.abort(new Error('AI request timed out — please retry.'));},50000);
+    const timer=setTimeout(()=>{timedOut=true;ctrl.abort(new Error('AI request timed out — please retry.'));},65000);
     try{
       const target=path==='/api/ai/chat'?'.'+path:'./api/ai/chat';
       let res=null,netErr=null;
@@ -2734,7 +2944,7 @@ function useAiProvider(){
   },[]);
   return{...state,hasKey:state.isCloud&&!!state.provider,active:state.isCloud&&!!state.provider};
 }
-function AiBanner({description}){
+function AiBanner({description,hideWhenActive=false}){
   const{nav,signOut,openKeyModal}=useApp();
   const ai=useAiProvider();
   if(!ai.isCloud){
@@ -2744,6 +2954,7 @@ function AiBanner({description}){
     </div>;
   }
   if(ai.hasKey){
+    if(hideWhenActive)return null;
     return <div className="card px-4 py-2.5 mb-5 flex items-center gap-2.5 flex-wrap" style={{borderColor:hexA(PALETTE.mint,0.38),background:hexA(PALETTE.mint,0.05)}}>
       <Chip color={ai.provider.type==='gemini'?'sky':'mint'} dot><Icon name="cloud" size={10}/>AI Active · {ai.provider.name}{ai.provider.model?' ('+ai.provider.model+')':''}</Chip>
       <span className="text-xs text-mut flex-1">{description}</span>
@@ -2836,9 +3047,9 @@ function QuickKeyModal({open,onClose}){
       </>}
       <div className="grid sm:grid-cols-2 gap-3">
         <Field label="Model (optional)"><input className="inp" value={model} onChange={e=>setModel(e.target.value)} placeholder={useCustom?'gpt-4o-mini':'gemini-4-hydrogen'}/></Field>
-        <Field label="API Key" hint={useCustom?'Stored encrypted on this browser for your account.':'Default style: AQ.Ab8RN6... (never hardcoded).'}>
+        <Field label="API Key" hint={useCustom?'Syncs encrypted to your signed-in account across devices.':'Paste your Google AI Studio key (AIza... or AQ...). Syncs encrypted across devices.'}>
           <div className="relative">
-            <input className="inp !pr-10" type={show?'text':'password'} value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={useCustom?'Paste key':'AQ.Ab8RN6...'} autoFocus/>
+            <input className="inp !pr-10" type={show?'text':'password'} value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder={useCustom?'Paste key':'AIza... or AQ...'} autoFocus/>
             <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShow(s=>!s)} aria-label="Toggle visibility"><Icon name={show?'eyeOff':'eye'} size={15}/></button>
           </div>
         </Field>
@@ -3156,7 +3367,7 @@ function DashboardPage(){
       ?<div className="card px-4 py-3 mb-5 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.4),background:hexA(PALETTE.amber,0.06)}}>
         <Icon name="sparkles" size={16} className="text-amber"/><span className="text-sm flex-1">You're working locally in <b>Demo mode</b> (sample data only, real AI is off). <b>Sign in to use real AI for learning</b> and store your own coursework.</span>
         <Btn size="sm" variant="p" icon="login" onClick={async()=>{await signOut();nav('/login');}}>Sign in</Btn></div>
-      :<AiBanner description="Your workspace uses your active AI key across Chat, Lessons, Quizzes, Detective, Mind Maps, Voice & Documents."/>}
+      :<AiBanner hideWhenActive description="Your workspace uses your active AI key across Chat, Lessons, Quizzes, Detective, Mind Maps, Voice & Documents."/>}
     <OnboardingCard/>
     <div className="flex flex-wrap items-end justify-between gap-3 mb-6">
       <div><h1 className="font-display font-bold text-2xl sm:text-3xl">{greet}, <span className="grad-text">{name}</span></h1>
@@ -6168,7 +6379,7 @@ function SettingsPage(){
         <Slider label="Voice pitch" value={settings.tts_pitch} min={0.5} max={2} step={0.1} onChange={v=>updateSettings({tts_pitch:v})} fmt={v=>v.toFixed(1)}/>
       </div>
     </Section>
-    <Section icon="key" title="AI & Custom API Providers" sub="Use your Gemini API key (default) or add custom API providers with any HTTPS provider URL and key. Keys are stored in a per-account encrypted browser vault (never in localStorage or source code).">
+    <Section icon="key" title="AI & Custom API Providers" sub="Use your Google AI Studio Gemini API key (default) or add custom HTTPS providers. Keys are encrypted and automatically synced across every device you sign into.">
       {store.engine!=='cloud'&&<div className="rounded-xl border p-3.5 mb-4 flex items-center gap-3 flex-wrap" style={{borderColor:hexA(PALETTE.amber,0.4),background:hexA(PALETTE.amber,0.07)}}>
         <Icon name="info" size={15} className="text-amber shrink-0"/>
         <span className="text-xs flex-1">Working locally in Demo mode — real AI calls are disabled. <b>Sign in to use real AI for learning</b> with your own Gemini or custom provider API key.</span>
@@ -6192,7 +6403,7 @@ function SettingsPage(){
                   </div>
                   <div className="text-[11px] text-mut mt-1 font-mono truncate">{p.baseUrl||'https://generativelanguage.googleapis.com'} · {p.model||'default model'}</div>
                   <div className="text-[11px] mt-0.5" style={!hasProvKey&&isActive?{color:'var(--coral-t)'}:undefined}>
-                    {hasProvKey?`Active for this session (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'API Missing — click Edit to enter your key'}
+                    {hasProvKey?`Active & synced across devices (${p.apiKey.slice(0,4)}••••${p.apiKey.slice(-3)})`:'API Missing — click Edit to enter your key'}
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
@@ -6214,7 +6425,7 @@ function SettingsPage(){
               {editForm.type!=='gemini'&&<Field label="Provider URL"><input className="inp" value={editForm.baseUrl} onChange={e=>setEditForm(f=>({...f,baseUrl:e.target.value}))} placeholder="https://api.openai.com/v1"/></Field>}
               {editForm.type==='gemini'&&<Field label="Provider URL (optional custom Gemini endpoint)"><input className="inp" value={editForm.baseUrl} onChange={e=>setEditForm(f=>({...f,baseUrl:e.target.value}))} placeholder="https://generativelanguage.googleapis.com"/></Field>}
               <Field label="API Key"><div className="relative">
-                <input className="inp !pr-10" type={showEditKey?'text':'password'} value={editForm.apiKey} onChange={e=>setEditForm(f=>({...f,apiKey:e.target.value}))} placeholder={editForm.type==='gemini'?'AQ.Ab8RN6... (your Gemini API key)':'Paste provider API key'}/>
+                <input className="inp !pr-10" type={showEditKey?'text':'password'} value={editForm.apiKey} onChange={e=>setEditForm(f=>({...f,apiKey:e.target.value}))} placeholder={editForm.type==='gemini'?'AIza... or AQ... (Google AI Studio key)':'Paste provider API key'}/>
                 <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowEditKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showEditKey?'eyeOff':'eye'} size={15}/></button>
               </div></Field>
               <div className="flex gap-2">
@@ -6258,7 +6469,7 @@ function SettingsPage(){
         <div className="flex items-start justify-between gap-2 flex-wrap">
           <div>
             <h4 className="font-display font-semibold text-sm flex items-center gap-1.5"><Icon name="bulb" size={15} className="text-amber"/>Step-by-Step Guide: Get Your Own API Key</h4>
-            <p className="text-xs text-mut mt-0.5">Pick any platform below, copy your key from its official console, and paste it here (encrypted locally per account — never sent to git or shared).</p>
+            <p className="text-xs text-mut mt-0.5">Pick any platform below, copy your key from its official console, and paste it here (encrypted and synced to your signed-in account across devices — never hardcoded or shared).</p>
           </div>
         </div>
         <div className="space-y-2.5">
@@ -6448,7 +6659,7 @@ function RegisterPage(){
             </div>}
             <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key. Enter yours or click Add API Later above.">
               <div className="relative">
-                <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste your provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
+                <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste your provider API key':'AIza... or AQ... (Google AI Studio key)'}/>
                 <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
               </div>
             </Field>
@@ -6828,7 +7039,7 @@ function GoogleOnboardingModal(){
             </div>}
             <Field label={form.useCustomApi?'API Key':'Gemini API Key'} error={err.apiKey} hint="We do not provide an API key, or click Add API Later above.">
               <div className="relative">
-                <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste provider API key':'AQ.Ab8RN6... (your Gemini API key)'}/>
+                <input className={cls('inp !pr-10',err.apiKey&&'inp-err')} type={showKey?'text':'password'} value={form.apiKey} onChange={e=>setForm(f=>({...f,apiKey:e.target.value}))} placeholder={form.useCustomApi?'Paste provider API key':'AIza... or AQ... (Google AI Studio key)'}/>
                 <button type="button" className="absolute right-3 top-1/2 -translate-y-1/2 text-mut hover:text-ink" onClick={()=>setShowKey(s=>!s)} aria-label="Toggle API key visibility"><Icon name={showKey?'eyeOff':'eye'} size={15}/></button>
               </div>
             </Field>

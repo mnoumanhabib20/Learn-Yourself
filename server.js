@@ -280,7 +280,19 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
         return opts;
       };
 
-      const callGemRestFallback = async (useModel, useJsonMime) => {
+      const isKeyOrQuotaErr = (st, msg) =>
+        st === 401 ||
+        st === 429 ||
+        /API_KEY_INVALID|API key not valid|API key expired|RESOURCE_EXHAUSTED|quota exceeded/i.test(msg || '') ||
+        (st === 403 && !/model|interactions|thinking|beta/i.test(msg || ''));
+      const isTransientErr = (st, msg) =>
+        st === 503 ||
+        st === 502 ||
+        st === 500 ||
+        /high demand|unavailable|overloaded|try again later|temporarily|capacity|internal error/i.test(msg || '');
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      const callGemRestFallback = async (useModel, useJsonMime, timeoutMs = 24000) => {
         const url = `${parsedCustomOrigin}/v1beta/models/${encodeURIComponent(useModel)}:generateContent`;
         const payload = {
           systemInstruction: { parts: [{ text: systemInstruction }] },
@@ -293,7 +305,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
         const up = await fetch(url, {
           method: 'POST',
           redirect: 'error',
-          signal: AbortSignal.timeout(40000),
+          signal: AbortSignal.timeout(timeoutMs),
           headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
           body: JSON.stringify(payload),
         });
@@ -305,44 +317,99 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
           e.status = up.status;
           throw e;
         }
-        const txt = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
-        return txt;
+        return (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+      };
+
+      const callGemRestWithRecovery = async (useModel) => {
+        try {
+          return await callGemRestFallback(useModel, wantJson, 24000);
+        } catch (err) {
+          const st = err?.status || err?.statusCode;
+          const msg = extractGemErrMsg(err);
+          if (isKeyOrQuotaErr(st, msg)) throw err;
+          if (st === 400 && wantJson) {
+            return await callGemRestFallback(useModel, false, 24000);
+          }
+          if (isTransientErr(st, msg)) {
+            await sleep(450);
+            return await callGemRestFallback(useModel, wantJson, 24000);
+          }
+          throw err;
+        }
+      };
+
+      const tryInteractionsWithModel = async (useModel, timeoutMs = 22000) => {
+        try {
+          return await ai.interactions.create(buildCreateOpts(useModel, wantJson, true), { timeout: timeoutMs });
+        } catch (err1) {
+          const st1 = err1?.status || err1?.statusCode;
+          const msg1 = extractGemErrMsg(err1);
+          if (isKeyOrQuotaErr(st1, msg1)) throw err1;
+          if ((st1 === 400 || st1 === 404) && /thinking_level|generation_config/i.test(msg1)) {
+            return await ai.interactions.create(buildCreateOpts(useModel, wantJson, false), { timeout: timeoutMs });
+          }
+          if (st1 === 400 && wantJson && /response_format|schema|json/i.test(msg1)) {
+            return await ai.interactions.create(buildCreateOpts(useModel, false, true), { timeout: timeoutMs });
+          }
+          throw err1;
+        }
       };
 
       let activeModel = model;
       let reply = '';
       try {
-        let interaction;
+        let interaction = null;
         try {
-          interaction = await ai.interactions.create(buildCreateOpts(activeModel, wantJson, true), { timeout: 45000 });
+          interaction = await tryInteractionsWithModel(activeModel, 22000);
         } catch (err1) {
           const st1 = err1?.status || err1?.statusCode;
           const msg1 = extractGemErrMsg(err1);
-          if ((st1 === 400 || st1 === 404) && /thinking_level|generation_config/i.test(msg1)) {
-            interaction = await ai.interactions.create(buildCreateOpts(activeModel, wantJson, false), { timeout: 45000 });
-          } else if (st1 === 400 && wantJson && /response_format|schema|json/i.test(msg1)) {
-            interaction = await ai.interactions.create(buildCreateOpts(activeModel, false, true), { timeout: 45000 });
-          } else if ((st1 === 404 || st1 === 405 || (st1 === 400 && /not found|not supported/i.test(msg1))) && activeModel === 'gemini-4-hydrogen') {
+          if (isKeyOrQuotaErr(st1, msg1)) throw err1;
+
+          // Brief retry on the primary model for transient high-demand spikes
+          if (isTransientErr(st1, msg1)) {
+            await sleep(450);
             try {
-              activeModel = 'gemini-2.5-flash';
-              interaction = await ai.interactions.create(buildCreateOpts(activeModel, wantJson, false), { timeout: 45000 });
-            } catch (_err2) {
-              reply = await callGemRestFallback('gemini-2.5-flash', wantJson).catch(async (restErr) => {
-                if (restErr?.status === 400 && wantJson) return callGemRestFallback('gemini-2.5-flash', false);
-                throw restErr;
-              });
+              interaction = await tryInteractionsWithModel(activeModel, 18000);
+            } catch (errRetry) {
+              const stR = errRetry?.status || errRetry?.statusCode;
+              const msgR = extractGemErrMsg(errRetry);
+              if (isKeyOrQuotaErr(stR, msgR)) throw errRetry;
             }
-          } else if (st1 === 404 || st1 === 405 || (st1 === 400 && /interactions/i.test(msg1))) {
-            reply = await callGemRestFallback(activeModel, wantJson).catch(async (restErr) => {
-              if (restErr?.status === 400 && wantJson) return callGemRestFallback(activeModel, false);
-              throw restErr;
-            });
-          } else {
-            throw err1;
+          }
+
+          // Fail over to gemini-2.5-flash (or REST generateContent) if primary model is unavailable/unsupported
+          if (!interaction) {
+            if (/^gemini-4-/i.test(activeModel)) {
+              activeModel = 'gemini-2.5-flash';
+              try {
+                interaction = await tryInteractionsWithModel(activeModel, 20000);
+              } catch (errFlash) {
+                const stF = errFlash?.status || errFlash?.statusCode;
+                const msgF = extractGemErrMsg(errFlash);
+                if (isKeyOrQuotaErr(stF, msgF)) throw errFlash;
+                try {
+                  reply = await callGemRestWithRecovery('gemini-2.5-flash');
+                } catch (errRest) {
+                  const stRest = errRest?.status || errRest?.statusCode;
+                  const msgRest = extractGemErrMsg(errRest);
+                  if (isKeyOrQuotaErr(stRest, msgRest) || !isTransientErr(stRest, msgRest)) throw errRest;
+                  activeModel = 'gemini-2.0-flash';
+                  reply = await callGemRestWithRecovery('gemini-2.0-flash');
+                }
+              }
+            } else {
+              reply = await callGemRestWithRecovery(activeModel);
+            }
           }
         }
         if (!reply && interaction) {
           reply = extractGemReply(interaction);
+        }
+        if (!reply) {
+          const fallbackModel = /^gemini-4-/i.test(activeModel) ? 'gemini-2.5-flash' : activeModel;
+          activeModel = fallbackModel;
+          reply = await callGemRestWithRecovery(fallbackModel);
         }
       } catch (gemErr) {
         const cleaned = extractGemErrMsg(gemErr);

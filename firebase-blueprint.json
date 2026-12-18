@@ -365,6 +365,25 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "user_id", "page", "name", "config", "created_at", "updated_at", "createdAt", "updatedAt"]
+    },
+    "AiCredentials": {
+      "title": "AiCredentials",
+      "description": "Encrypted per-user AI provider configuration and API keys synced across devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "v": { "type": "number" },
+        "alg": { "type": "string", "enum": ["aes-gcm-pbkdf2", "b64-fallback"] },
+        "salt": { "type": "string", "maxLength": 128 },
+        "iv": { "type": "string", "maxLength": 128 },
+        "ciphertext": { "type": "string", "maxLength": 32768 },
+        "created_at": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "maxLength": 40 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "v", "alg", "salt", "iv", "ciphertext", "created_at", "updated_at", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -379,6 +398,10 @@
     "/users/{userId}/user_settings/{docId}": {
       "schema": { "$ref": "#/entities/UserSettings" },
       "description": "User preferences synced across devices."
+    },
+    "/users/{userId}/ai_credentials/{docId}": {
+      "schema": { "$ref": "#/entities/AiCredentials" },
+      "description": "Encrypted AI provider configuration and API keys owned by userId."
     },
     "/users/{userId}/subjects/{docId}": {
       "schema": { "$ref": "#/entities/Subject" },

@@ -312,6 +312,18 @@ service cloud.firestore {
         && data.config is map;
     }
 
+    function isValidAiCredentials(data, userId, docId) {
+      return hasBaseFields(data, userId, docId)
+        && docId == 'active'
+        && data.keys().hasAll(['id', 'user_id', 'v', 'alg', 'salt', 'iv', 'ciphertext', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'user_id', 'v', 'alg', 'salt', 'iv', 'ciphertext', 'created_at', 'updated_at', 'createdAt', 'updatedAt'])
+        && data.v is number && data.v >= 1 && data.v <= 10
+        && data.alg is string && data.alg in ['aes-gcm-pbkdf2', 'b64-fallback']
+        && data.salt is string && data.salt.size() <= 128
+        && data.iv is string && data.iv.size() <= 128
+        && data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 32768;
+    }
+
     // ================= COLLECTION RULES =================
     match /users/{userId} {
       allow get: if isValidId(userId) && isOwner(userId);
@@ -493,6 +505,15 @@ service cloud.firestore {
         allow create: if isOwner(userId) && isValidSavedView(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
         allow update: if isOwner(userId) && isValidId(docId) && isValidSavedView(incoming(), userId, docId) && hasImmutableBase()
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'config', 'updated_at', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(docId);
+      }
+
+      match /ai_credentials/{docId} {
+        allow get: if isValidId(docId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.user_id == request.auth.uid;
+        allow create: if isOwner(userId) && isValidAiCredentials(incoming(), userId, docId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+        allow update: if isOwner(userId) && isValidId(docId) && isValidAiCredentials(incoming(), userId, docId) && hasImmutableBase()
+          && incoming().diff(existing()).affectedKeys().hasOnly(['v', 'alg', 'salt', 'iv', 'ciphertext', 'updated_at', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(docId);
       }
     }
