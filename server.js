@@ -26,7 +26,9 @@ app.use('/assets', express.static(path.join(__dirname, 'assets')));
 let certCache = { certs: null, expiresAt: 0 };
 async function getGoogleCerts() {
   if (certCache.certs && Date.now() < certCache.expiresAt) return certCache.certs;
-  const res = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+  const res = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com', {
+    signal: AbortSignal.timeout(10000),
+  });
   if (!res.ok) throw new Error('Unable to fetch Firebase public keys');
   const cc = res.headers.get('cache-control') || '';
   const match = cc.match(/max-age=(\d+)/);
@@ -204,19 +206,52 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
     ? provider.model.trim().slice(0, 120)
     : (pType === 'gemini' ? 'gemini-4-hydrogen' : pType === 'anthropic' ? 'claude-3-5-sonnet-latest' : 'gpt-4o-mini');
 
+  const extractGemReply = (interaction) => {
+    const direct = (interaction?.output_text || '').trim();
+    if (direct) return direct;
+    const steps = Array.isArray(interaction?.steps) ? interaction.steps : [];
+    const parts = [];
+    for (const s of steps) {
+      if (s?.type === 'model_output' && Array.isArray(s.content)) {
+        for (const c of s.content) {
+          if (c?.type === 'text' && c.text) parts.push(c.text);
+        }
+      }
+    }
+    return parts.join('\n').trim();
+  };
+
+  const extractGemErrMsg = (err) => {
+    const rawBody = typeof err?.body === 'string' ? err.body : (err?.body ? JSON.stringify(err.body) : '');
+    if (rawBody) {
+      try {
+        const parsed = JSON.parse(rawBody);
+        const m = parsed?.error?.message || parsed?.message;
+        if (m) return String(m);
+      } catch {}
+    }
+    const rawMsg = String(err?.message || '');
+    const nested = rawMsg.match(/"message"\s*:\s*"([^"]+)"/);
+    if (nested) return nested[1];
+    return rawMsg.replace(/\s*\{"httpMeta":[\s\S]*$/, '').trim() || 'Gemini request failed.';
+  };
+
   try {
     if (pType === 'gemini') {
       let baseUrl;
+      let parsedCustomOrigin = 'https://generativelanguage.googleapis.com';
       if (provider.baseUrl && String(provider.baseUrl).trim()) {
         const parsed = await assertSafeExternalUrl(provider.baseUrl);
         if (parsed.hostname.toLowerCase() !== 'generativelanguage.googleapis.com') {
           baseUrl = parsed.origin + parsed.pathname.replace(/\/$/, '');
+          parsedCustomOrigin = baseUrl;
         }
       }
       const ai = new GoogleGenAI({
         apiKey,
         httpOptions: {
           ...(baseUrl ? { baseUrl } : {}),
+          timeout: 45000,
           headers: { 'User-Agent': 'aistudio-build' },
         },
       });
@@ -226,19 +261,96 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
             type: m.role === 'assistant' ? 'model_output' : 'user_input',
             content: [{ type: 'text', text: m.content }],
           }));
-      const createOpts = {
-        model,
-        input,
-        system_instruction: systemInstruction,
-        store: false,
+
+      const buildCreateOpts = (useModel, useJsonFormat, useThinkingConfig) => {
+        const opts = {
+          model: useModel,
+          input,
+          system_instruction: systemInstruction,
+          store: false,
+        };
+        if (useThinkingConfig && /^gemini-4-(hydrogen|neon|argon|carbon)$/i.test(useModel)) {
+          opts.generation_config = { thinking_level: body.thinking_level === 'high' ? 'high' : 'low' };
+        }
+        if (useJsonFormat) {
+          opts.response_format = schema
+            ? { type: 'text', mime_type: 'application/json', schema }
+            : { type: 'text', mime_type: 'application/json' };
+        }
+        return opts;
       };
-      if (wantJson) {
-        createOpts.response_format = schema
-          ? { type: 'text', mime_type: 'application/json', schema }
-          : { type: 'text', mime_type: 'application/json' };
+
+      const callGemRestFallback = async (useModel, useJsonMime) => {
+        const url = `${parsedCustomOrigin}/v1beta/models/${encodeURIComponent(useModel)}:generateContent`;
+        const payload = {
+          systemInstruction: { parts: [{ text: systemInstruction }] },
+          contents: cleanMessages.map((m) => ({
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts: [{ text: m.content }],
+          })),
+        };
+        if (useJsonMime) payload.generationConfig = { responseMimeType: 'application/json' };
+        const up = await fetch(url, {
+          method: 'POST',
+          redirect: 'error',
+          signal: AbortSignal.timeout(40000),
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          body: JSON.stringify(payload),
+        });
+        const rawText = await up.text();
+        let data = {};
+        try { data = JSON.parse(rawText); } catch {}
+        if (!up.ok) {
+          const e = new Error(data?.error?.message || `Gemini returned HTTP ${up.status}`);
+          e.status = up.status;
+          throw e;
+        }
+        const txt = (data?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('\n').trim();
+        return txt;
+      };
+
+      let activeModel = model;
+      let reply = '';
+      try {
+        let interaction;
+        try {
+          interaction = await ai.interactions.create(buildCreateOpts(activeModel, wantJson, true), { timeout: 45000 });
+        } catch (err1) {
+          const st1 = err1?.status || err1?.statusCode;
+          const msg1 = extractGemErrMsg(err1);
+          if ((st1 === 400 || st1 === 404) && /thinking_level|generation_config/i.test(msg1)) {
+            interaction = await ai.interactions.create(buildCreateOpts(activeModel, wantJson, false), { timeout: 45000 });
+          } else if (st1 === 400 && wantJson && /response_format|schema|json/i.test(msg1)) {
+            interaction = await ai.interactions.create(buildCreateOpts(activeModel, false, true), { timeout: 45000 });
+          } else if ((st1 === 404 || st1 === 405 || (st1 === 400 && /not found|not supported/i.test(msg1))) && activeModel === 'gemini-4-hydrogen') {
+            try {
+              activeModel = 'gemini-2.5-flash';
+              interaction = await ai.interactions.create(buildCreateOpts(activeModel, wantJson, false), { timeout: 45000 });
+            } catch (_err2) {
+              reply = await callGemRestFallback('gemini-2.5-flash', wantJson).catch(async (restErr) => {
+                if (restErr?.status === 400 && wantJson) return callGemRestFallback('gemini-2.5-flash', false);
+                throw restErr;
+              });
+            }
+          } else if (st1 === 404 || st1 === 405 || (st1 === 400 && /interactions/i.test(msg1))) {
+            reply = await callGemRestFallback(activeModel, wantJson).catch(async (restErr) => {
+              if (restErr?.status === 400 && wantJson) return callGemRestFallback(activeModel, false);
+              throw restErr;
+            });
+          } else {
+            throw err1;
+          }
+        }
+        if (!reply && interaction) {
+          reply = extractGemReply(interaction);
+        }
+      } catch (gemErr) {
+        const cleaned = extractGemErrMsg(gemErr);
+        const mapped = new Error(cleaned);
+        mapped.status = gemErr?.status || gemErr?.statusCode;
+        throw mapped;
       }
-      const interaction = await ai.interactions.create(createOpts);
-      const reply = (interaction.output_text || '').trim();
+
       if (!reply) {
         return res.status(502).json({ error: 'Gemini returned an empty response.' });
       }
@@ -248,7 +360,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
         json: parsedJson,
         citations: Array.isArray(parsedJson?.citations) ? parsedJson.citations : [],
         follow_ups: Array.isArray(parsedJson?.follow_ups) ? parsedJson.follow_ups : [],
-        model,
+        model: activeModel,
       });
     }
 
@@ -263,7 +375,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
       const upstream = await fetch(finalHref, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(40000),
         headers: {
           'Content-Type': 'application/json',
           'x-api-key': apiKey,
@@ -319,7 +431,7 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
       return fetch(finalHref, {
         method: 'POST',
         redirect: 'error',
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(40000),
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${apiKey}`,
@@ -355,14 +467,17 @@ app.post('/api/ai/chat', requireFirebaseAuth, async (req, res) => {
     });
   } catch (err) {
     const status = err?.status || err?.statusCode;
-    const msg = err?.message || 'AI request failed.';
-    if (status === 429 || /RESOURCE_EXHAUSTED/i.test(msg)) {
-      return res.status(429).json({ error: msg, code: 'rate-limited' });
+    const rawMsg = err?.message || 'AI request failed.';
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError' || /timed out|aborted/i.test(rawMsg)) {
+      return res.status(504).json({ error: 'AI provider took too long to respond — please try again.' });
     }
-    if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
-      return res.status(status || 400).json({ error: msg, code: 'invalid-key' });
+    if (status === 429 || /RESOURCE_EXHAUSTED/i.test(rawMsg)) {
+      return res.status(429).json({ error: rawMsg, code: 'rate-limited' });
     }
-    return res.status(400).json({ error: msg });
+    if (status === 400 || status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED|API key not valid/i.test(rawMsg)) {
+      return res.status(status || 400).json({ error: rawMsg, code: 'invalid-key' });
+    }
+    return res.status(status >= 400 && status < 600 ? status : 400).json({ error: rawMsg });
   }
 });
 

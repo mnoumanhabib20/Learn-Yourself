@@ -1983,6 +1983,10 @@ function getActiveAiProvider(){
   return active&&active.apiKey&&active.apiKey.trim()?{...active,apiKey:active.apiKey.trim()}:null;
 }
 async function callProviderDirect(provider,body,signal){
+  const ownCtrl=!signal?new AbortController():null;
+  const ownTimer=ownCtrl?setTimeout(()=>ownCtrl.abort(new Error('AI request timed out — please retry.')),45000):null;
+  const activeSignal=signal||ownCtrl.signal;
+  try{
   const apiKey=String(provider.apiKey||'').trim();
   const pType=String(provider.type||'gemini');
   const model=String(provider.model||'').trim()||(pType==='gemini'?'gemini-4-hydrogen':pType==='anthropic'?'claude-3-5-sonnet-latest':'gpt-4o-mini');
@@ -2000,7 +2004,7 @@ async function callProviderDirect(provider,body,signal){
   if(pType==='gemini'){
     const rawBase=String(provider.baseUrl||'https://generativelanguage.googleapis.com').trim().replace(/\/$/,'');
     if(!/^https:\/\/\S+/i.test(rawBase))throw new Error('Provider URL must start with https://');
-    const callGem=async(useModel,useJsonMime)=>{
+    const callGemRest=async(useModel,useJsonMime)=>{
       const url=`${rawBase}/v1beta/models/${encodeURIComponent(useModel)}:generateContent`;
       const payload={
         systemInstruction:{parts:[{text:sys}]},
@@ -2009,21 +2013,49 @@ async function callProviderDirect(provider,body,signal){
       if(useJsonMime)payload.generationConfig={responseMimeType:'application/json'};
       return fetch(url,{
         method:'POST',
-        signal,
+        signal:activeSignal,
+        headers:{'Content-Type':'application/json','x-goog-api-key':apiKey},
+        body:JSON.stringify(payload)
+      });
+    };
+    const callGemInteractions=async(useModel,useJsonFmt)=>{
+      const url=`${rawBase}/v1/interactions`;
+      const input=cleanMsgs.length===1
+        ?cleanMsgs[0].content
+        :cleanMsgs.map(m=>({type:m.role==='assistant'?'model_output':'user_input',content:[{type:'text',text:m.content}]}));
+      const payload={model:useModel,input,system_instruction:sys,store:false};
+      if(/^gemini-4-(hydrogen|neon|argon|carbon)$/i.test(useModel))payload.generation_config={thinking_level:'low'};
+      if(useJsonFmt)payload.response_format={type:'text',mime_type:'application/json'};
+      return fetch(url,{
+        method:'POST',
+        signal:activeSignal,
         headers:{'Content-Type':'application/json','x-goog-api-key':apiKey},
         body:JSON.stringify(payload)
       });
     };
     let activeModel=model;
-    let res=await callGem(activeModel,wantJson);
-    if(res.status===404&&activeModel==='gemini-4-hydrogen'){
-      activeModel='gemini-2.5-flash';
-      res=await callGem(activeModel,wantJson);
+    let res=await callGemRest(activeModel,wantJson);
+    let data=await res.json().catch(()=>({}));
+    if((res.status===404||res.status===400&&/not found|not supported|generateContent/i.test(data?.error?.message||''))&&/^gemini-4-/i.test(activeModel)){
+      const interRes=await callGemInteractions(activeModel,wantJson).catch(()=>null);
+      if(interRes&&interRes.ok){
+        const interData=await interRes.json().catch(()=>({}));
+        const interText=String(interData?.output_text||'').trim();
+        if(interText){
+          const parsedJson=wantJson?tryParseJson(interText):null;
+          return{reply:interText,json:parsedJson,citations:Array.isArray(parsedJson?.citations)?parsedJson.citations:[],follow_ups:Array.isArray(parsedJson?.follow_ups)?parsedJson.follow_ups:[],model:activeModel};
+        }
+      }
+      if(activeModel==='gemini-4-hydrogen'){
+        activeModel='gemini-2.5-flash';
+        res=await callGemRest(activeModel,wantJson);
+        data=await res.json().catch(()=>({}));
+      }
     }
     if(res.status===400&&wantJson){
-      res=await callGem(activeModel,false);
+      res=await callGemRest(activeModel,false);
+      data=await res.json().catch(()=>({}));
     }
-    const data=await res.json().catch(()=>({}));
     if(res.status===429)throw new Error('rate-limited');
     if(!res.ok)throw new Error(data?.error?.message||('provider-'+res.status));
     const reply=(data?.candidates?.[0]?.content?.parts||[]).map(p=>p.text||'').join('\n').trim();
@@ -2037,7 +2069,7 @@ async function callProviderDirect(provider,body,signal){
     const url=/\/messages$/.test(rawBase)?rawBase:`${rawBase}/messages`;
     const res=await fetch(url,{
       method:'POST',
-      signal,
+      signal:activeSignal,
       headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
       body:JSON.stringify({model,max_tokens:wantJson?4096:1600,system:sys,messages:cleanMsgs})
     });
@@ -2057,7 +2089,7 @@ async function callProviderDirect(provider,body,signal){
     if(withJsonObj)payload.response_format={type:'json_object'};
     return fetch(url,{
       method:'POST',
-      signal,
+      signal:activeSignal,
       headers:{'Content-Type':'application/json','Authorization':'Bearer '+apiKey},
       body:JSON.stringify(payload)
     });
@@ -2072,6 +2104,12 @@ async function callProviderDirect(provider,body,signal){
   if(!reply)throw new Error('Provider returned an empty response.');
   const parsedJson=wantJson?tryParseJson(reply):null;
   return{reply,json:parsedJson,citations:Array.isArray(parsedJson?.citations)?parsedJson.citations:[],follow_ups:Array.isArray(parsedJson?.follow_ups)?parsedJson.follow_ups:[],model};
+  }catch(err){
+    if(err?.name==='AbortError'||/signal is aborted/i.test(err?.message||'')){
+      throw new Error('AI request timed out — please retry.');
+    }
+    throw err;
+  }finally{if(ownTimer)clearTimeout(ownTimer);}
 }
 const AI={
   canUse(){return store.engine==='cloud'&&!!getActiveAiProvider();},
@@ -2082,21 +2120,33 @@ const AI={
     const provider=body?.providerOverride||getActiveAiProvider();
     if(!provider||!provider.apiKey)throw new Error('ai-key-missing');
     const token=await FB.auth.currentUser.getIdToken();
-    const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),60000);
+    const ctrl=new AbortController();
+    let timedOut=false;
+    const timer=setTimeout(()=>{timedOut=true;ctrl.abort(new Error('AI request timed out — please retry.'));},50000);
     try{
       const target=path==='/api/ai/chat'?'.'+path:'./api/ai/chat';
-      let res=null;
+      let res=null,netErr=null;
       try{
         res=await fetch(target,{method:'POST',headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},body:JSON.stringify({...body,provider}),signal:ctrl.signal});
-      }catch(_){res=null;}
+      }catch(e){
+        if(timedOut||e?.name==='AbortError'||ctrl.signal.aborted){
+          throw new Error('AI request timed out — please retry.');
+        }
+        netErr=e;res=null;
+      }
       if(!res||res.status===404||res.status===405){
-        return await callProviderDirect(provider,body,ctrl.signal);
+        return await callProviderDirect(provider,body);
       }
       const data=await res.json().catch(()=>({}));
       if(res.status===429||data.code==='rate-limited')throw new Error('rate-limited');
       if(data.code==='ai-key-missing')throw new Error('ai-key-missing');
-      if(!res.ok)throw new Error(data.error||('backend-'+res.status));
+      if(!res.ok)throw new Error(data.error||netErr?.message||('backend-'+res.status));
       return data;
+    }catch(err){
+      if(err?.name==='AbortError'||/signal is aborted/i.test(err?.message||'')){
+        throw new Error('AI request timed out — please retry.');
+      }
+      throw err;
     }finally{clearTimeout(timer);}
   },
   async json(system,userPrompt,extra={}){
@@ -2118,16 +2168,17 @@ const AI={
     if(!parsed)throw new Error('AI response could not be parsed as JSON.');
     return parsed;
   },
-  async chat({messages,levelLabel,docChunks}){
+  async chat({messages,levelLabel,docChunks,context}){
     const prov=getActiveAiProvider();
     const hasDocs=Array.isArray(docChunks)&&docChunks.length>0;
+    const extraCtx=context&&String(context).trim()?'\n\nLesson context:\n'+String(context).trim().slice(0,3000):'';
     const sys=`You are LearnYourself AI Study Assistant teaching a university student at the ${levelLabel||'Intermediate'} level.
 Return STRICT JSON:
 {
   "reply": "clear, structured explanation in plain readable prose/bullets with worked examples where useful${hasDocs?' (cite [p.N] whenever referencing attached document excerpts, or clearly state if the document does not cover the question)':''}",
   "cited_pages": [integer page numbers referenced, or empty array],
   "follow_ups": ["short natural next question 1", "short next question 2", "short next question 3"]
-}`;
+}${extraCtx}`;
     const res=await this.call('/api/ai/chat',{
       messages,
       level:levelLabel||'Intermediate',
@@ -3553,7 +3604,8 @@ function AssistantPage(){
     if(conv.title==='New conversation')store.update('chat_conversations',conv.id,{title:msg.slice(0,48)+(msg.length>48?'…':''),level});
     store.update('chat_conversations',conv.id,{updated_at:nowISO()});
     const docId=docOverride!==undefined?docOverride:conv.document_id;
-    const docChunks=docId?chunks.filter(c=>c.document_id===docId):null;
+    const allDocChunks=docId?chunks.filter(c=>c.document_id===docId):[];
+    const docChunks=allDocChunks.length?sampleDocChunks(allDocChunks,20,msg):null;
     let answer=null;
     if(store.engine!=='cloud'){
       await new Promise(r=>setTimeout(r,380));
@@ -3668,42 +3720,130 @@ function DocumentsPage(){
   const{nav,toast,signOut,openKeyModal}=useApp();
   const ai=useAiProvider();
   const docs=useRows('documents'),chunks=useRows('document_chunks');
-  const[uploading,setUploading]=useState(null);const[progress,setProgress]=useState(0);const[err,setErr]=useState('');
+  const[uploading,setUploading]=useState(null);const[uploadPhase,setUploadPhase]=useState('');const[progress,setProgress]=useState(0);const[err,setErr]=useState('');
   const[viewer,setViewer]=useState(null);const[tab,setTab]=useState('pages');const[dragOver,setDragOver]=useState(false);
-  const[docSummaries,setDocSummaries]=useState({});const[sumBusy,setSumBusy]=useState(false);
+  const[sumBusy,setSumBusy]=useState(false);const[localFileIds,setLocalFileIds]=useState(()=>new Set());
   const fileRef=useRef(null);
-  const handleFiles=async(files)=>{
-    const file=files[0];if(!file)return;setErr('');setUploading(file.name);setProgress(0.05);
-    try{
-      const{pages,kind}=await extractFile(file,p=>setProgress(0.05+p*0.8));
-      const doc=store.insert('documents',{name:file.name,kind,size_bytes:file.size,page_count:pages.length,storage_path:null});
-      const cs=chunkPages(pages);
-      store.insertMany('document_chunks',cs.map(c=>({document_id:doc.id,page:c.page,ord:c.ord,content:c.content})));
-      store.insert('study_activity',{type:'document',title:'Uploaded '+file.name+' ('+pages.length+' pages)',minutes:0,day:dayKey(new Date()),meta:{}});
-      setProgress(1);toast('“'+file.name+'” processed — '+cs.length+' chunks across '+pages.length+' pages.','success');
-      if(store.engine==='cloud'&&store.sb){try{await store.sb.storage.from('documents').upload(store.uid+'/'+doc.id+'/'+file.name,file);}catch(_){}}
-    }catch(e){setErr(e.message||'Could not process this file.');}
-    finally{setUploading(null);setProgress(0);if(fileRef.current)fileRef.current.value='';}
-  };
-  const delDoc=(d)=>{const cs=chunks.filter(c=>c.document_id===d.id);
-    store.removeRows('document_chunks',cs.map(c=>c.id));store.removeRows('documents',[d.id]);if(viewer?.id===d.id)setViewer(null);
-    toast('Document deleted.','info',{label:'Undo',fn:()=>store.restore([{t:'documents',rows:[d]},{t:'document_chunks',rows:cs}])});};
-  const docChunks=(id)=>chunks.filter(c=>c.document_id===id).sort((a,b)=>a.page-b.page||a.ord-b.ord);
+  useEffect(()=>{
+    let cancelled=false;
+    (async()=>{
+      const next=new Set();
+      for(const d of docs){
+        try{if(await DB.docFileGet(d.id))next.add(d.id);}catch(_){}
+      }
+      if(!cancelled)setLocalFileIds(next);
+    })();
+    return()=>{cancelled=true;};
+  },[docs]);
+  const docChunks=(id)=>chunks.filter(c=>c.document_id===id).sort((a,b)=>(a.page-b.page)||(a.ord-b.ord));
   const pagesOf=(id)=>{const cs=docChunks(id);const byPage={};cs.forEach(c=>{(byPage[c.page]=byPage[c.page]||[]).push(c.content);});
-    return Object.entries(byPage).map(([p,arr])=>({page:parseInt(p),text:arr.join(' ')}));};
+    return Object.entries(byPage).map(([p,arr])=>({page:parseInt(p,10),text:arr.join(' ')}));};
+  const liveViewer=viewer?(docs.find(d=>d.id===viewer.id)||viewer):null;
+  const handleFiles=async(files)=>{
+    const file=files[0];if(!file)return;setErr('');setUploading(file.name);setUploadPhase('Extracting pages locally…');setProgress(0.05);
+    try{
+      const docId=uuid();
+      await DB.docFilePut(docId,file);
+      const{pages,kind}=await extractFile(file,p=>setProgress(0.05+p*0.6));
+      const cs=chunkPages(pages);
+      const baseAnalysis=extractLocalDocAnalysis(file.name,pages,cs);
+      setUploadPhase('Saving extracted text & study data to cloud…');setProgress(0.75);
+      await store.insertAsync('documents',{
+        id:docId,
+        name:file.name,
+        kind,
+        size_bytes:file.size,
+        page_count:pages.length,
+        storage_path:'local-device',
+        summary:baseAnalysis.summary,
+        concepts:baseAnalysis.concepts,
+        study_questions:baseAnalysis.studyQuestions,
+        topics:baseAnalysis.topics,
+        analyzed_at:nowISO(),
+        analysis_source:'extracted'
+      });
+      await store.insertManyAsync('document_chunks',cs.map(c=>({document_id:docId,page:c.page,ord:c.ord,content:c.content})));
+      await store.insertAsync('study_activity',{type:'document',title:'Uploaded '+file.name+' ('+pages.length+' pages)',minutes:0,day:dayKey(new Date()),meta:{document_id:docId}});
+      setLocalFileIds(prev=>new Set([...prev,docId]));
+      if(ai.isCloud&&ai.hasKey){
+        setUploadPhase('Analyzing concepts & study topics with AI…');setProgress(0.88);
+        try{
+          const aiRes=await AI.summarizeDoc(file.name,cs);
+          await store.updateAsync('documents',docId,{
+            summary:aiRes.summary||baseAnalysis.summary,
+            concepts:aiRes.concepts?.length?aiRes.concepts:baseAnalysis.concepts,
+            study_questions:aiRes.studyQuestions?.length?aiRes.studyQuestions:baseAnalysis.studyQuestions,
+            topics:aiRes.topics?.length?aiRes.topics:baseAnalysis.topics,
+            analyzed_at:nowISO(),
+            analysis_source:'ai'
+          });
+          setProgress(1);
+          toast('“'+file.name+'” saved locally, AI-analyzed & synced across all your devices!','success');
+        }catch(aiErr){
+          setProgress(1);
+          toast('“'+file.name+'” extracted & synced across devices (AI analysis skipped: '+aiErr.message+').','info');
+        }
+      }else{
+        setProgress(1);
+        toast('“'+file.name+'” saved locally & synced across devices ('+cs.length+' chunks, '+pages.length+' pages).','success');
+      }
+    }catch(e){setErr(e.message||'Could not process this file.');}
+    finally{setUploading(null);setUploadPhase('');setProgress(0);if(fileRef.current)fileRef.current.value='';}
+  };
+  const delDoc=async(d)=>{
+    const cs=chunks.filter(c=>c.document_id===d.id);
+    const localBlob=await DB.docFileGet(d.id).catch(()=>null);
+    await DB.docFileDel([d.id]).catch(()=>{});
+    store.removeRows('document_chunks',cs.map(c=>c.id));
+    store.removeRows('documents',[d.id]);
+    if(viewer?.id===d.id)setViewer(null);
+    toast('Document deleted.','info',{label:'Undo',fn:()=>{if(localBlob)DB.docFilePut(d.id,localBlob);store.restore([{t:'documents',rows:[d]},{t:'document_chunks',rows:cs}]);}});
+  };
   const runSummary=async(doc)=>{
-    if(!ai.isCloud){toast('Sign in to use real AI for learning on your documents.','info');return;}
+    if(!ai.isCloud){toast('Sign in to use real AI for deep document analysis.','info');return;}
     if(!ai.hasKey){openKeyModal();return;}
     setSumBusy(true);
     try{
       const res=await AI.summarizeDoc(doc.name,docChunks(doc.id));
-      setDocSummaries(s=>({...s,[doc.id]:res}));
-    }catch(e){toast('AI summary failed: '+e.message,'error');}
+      await store.updateAsync('documents',doc.id,{
+        summary:res.summary,
+        concepts:res.concepts,
+        study_questions:res.studyQuestions,
+        topics:res.topics,
+        analyzed_at:nowISO(),
+        analysis_source:'ai'
+      });
+      toast('AI analysis saved & synced across your devices.','success');
+    }catch(e){toast('AI analysis failed: '+e.message,'error');}
     setSumBusy(false);
   };
   const openViewer=(doc,nextTab='pages')=>{
     setViewer(doc);setTab(nextTab);
-    if(nextTab==='summary'&&!docSummaries[doc.id]&&ai.hasKey)runSummary(doc);
+    if(nextTab==='summary'&&doc.analysis_source!=='ai'&&ai.hasKey)runSummary(doc);
+  };
+  const downloadLocalOrNotes=async(doc)=>{
+    const localBlob=await DB.docFileGet(doc.id).catch(()=>null);
+    if(localBlob){
+      download(localBlob.name||doc.name,localBlob);
+      toast('Downloading original file saved on this device.','success');
+      return;
+    }
+    const pages=pagesOf(doc.id);
+    const lines=[
+      '# '+(doc.name||'Synced Study Notes'),
+      doc.summary?('\n## Summary\n'+doc.summary):'',
+      (doc.topics&&doc.topics.length)?('\n## Key Topics\n'+doc.topics.map(t=>'- '+t).join('\n')):'',
+      (doc.concepts&&doc.concepts.length)?('\n## Key Concepts\n'+doc.concepts.map(c=>`- **${c.title}** (p.${c.page||1}): ${c.detail}`).join('\n')):'',
+      (doc.study_questions&&doc.study_questions.length)?('\n## Practice Questions\n'+doc.study_questions.map((q,i)=>`${i+1}. ${q}`).join('\n')):'',
+      pages.length?('\n## Extracted Pages\n'+pages.map(p=>`\n### Page ${p.page}\n${p.text}`).join('\n')):''
+    ].filter(Boolean).join('\n');
+    const outName=(doc.name||'notes').replace(/\.[^.]+$/,'')+'-synced-notes.md';
+    download(outName,lines,'text/markdown;charset=utf-8');
+    toast('Downloaded synced extracted notes (.md).','success');
+  };
+  const launchDocStudy=(doc,topicName)=>{
+    setViewer(null);
+    nav('/app/learn',{docStudy:{id:doc.id,name:doc.name,topic:topicName||''}});
   };
   const launchDocQuiz=(doc)=>{
     if(!ai.isCloud){toast('Sign in to use real AI for learning — AI document quizzes require a signed-in account.','info');return;}
@@ -3712,77 +3852,103 @@ function DocumentsPage(){
     nav('/app/learn',{docQuiz:{id:doc.id,name:doc.name}});
   };
   return <div>
-    <PageHead title="My Documents" sub="PDF · TXT · MD, max 10 MB — chunked with page numbers for grounded AI answers, summaries & quizzes"/>
-    <AiBanner description="Analyze uploaded notes with page-cited AI summaries, Q&A, or instant AI quizzes."/>
+    <PageHead title="My Documents" sub="Original files stay fast on this device; extracted text, topics & AI analysis sync across every device you sign into"/>
+    <AiBanner description="Upload PDF, TXT, or MD once — every page is extracted, analyzed, and synced so you can study on any device without re-uploading."/>
     <div onDragOver={e=>{e.preventDefault();setDragOver(true);}} onDragLeave={()=>setDragOver(false)} onDrop={e=>{e.preventDefault();setDragOver(false);handleFiles(e.dataTransfer.files);}}
       className={cls('card p-8 mb-5 text-center border-2 border-dashed transition-all',dragOver?'border-violet bg-violet/5':'border-line2')}>
       <input ref={fileRef} type="file" accept=".pdf,.txt,.md" className="hidden" onChange={e=>handleFiles(e.target.files)}/>
       {uploading?<div className="max-w-sm mx-auto">
         <Icon name="loader" size={26} className="spin text-violet mx-auto mb-3"/>
-        <div className="text-sm font-semibold mb-2">Extracting {uploading}…</div>
+        <div className="text-sm font-semibold mb-1">{uploading}</div>
+        <div className="text-xs text-mut mb-2">{uploadPhase||'Processing…'}</div>
         <div className="h-2 rounded-full bg-surface2 overflow-hidden"><div className="h-full rounded-full transition-all duration-300" style={{width:(progress*100)+'%',background:'linear-gradient(90deg,#7C5CFF,#22D3EE)'}}/></div>
-        <div className="text-[11px] text-mut mt-2">{Math.round(progress*100)}% · text stays in your workspace</div></div>
+        <div className="text-[11px] text-mut mt-2">{Math.round(progress*100)}% · stored locally & synced to your workspace</div></div>
       :<><Icon name="upload" size={28} className="text-violet mx-auto mb-3"/>
         <h3 className="font-display font-semibold mb-1">Drop a file here, or browse</h3>
-        <p className="text-xs text-mut mb-4">Text is extracted per page on-device, split into ~900-char chunks, and cited by page when the assistant answers.</p>
+        <p className="text-xs text-mut mb-4">Original file saves locally on this device; all extracted pages, concepts, summary & topics sync to the cloud so you can study on any other device.</p>
         <Btn variant="p" icon="upload" onClick={()=>fileRef.current?.click()}>Choose file</Btn>
         {err&&<div className="flex items-center justify-center gap-1.5 text-xs mt-3" style={{color:'var(--coral-t)'}}><Icon name="warn" size={13}/>{err}</div>}</>}
     </div>
-    {docs.length===0?<div className="card"><Empty icon="file" title="Your library is empty" body="Upload lecture notes or a chapter, then ask the assistant questions grounded in it — with honest page citations." /></div>
+    {docs.length===0?<div className="card"><Empty icon="file" title="Your library is empty" body="Upload lecture notes or a chapter once — it saves locally and syncs extracted text, concepts & study topics across all your devices." /></div>
     :<div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">
-      {docs.slice().sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(d=>{const cs=docChunks(d.id);
-        return <div key={d.id} className="card card-h p-4 cursor-pointer" onClick={()=>openViewer(d,'pages')}>
-          <div className="flex items-start gap-3 mb-3">
+      {docs.slice().sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(d=>{const cs=docChunks(d.id);const hasLocal=localFileIds.has(d.id);
+        return <div key={d.id} className="card card-h p-4 cursor-pointer flex flex-col" onClick={()=>openViewer(d,d.summary?'summary':'pages')}>
+          <div className="flex items-start gap-3 mb-2.5">
             <span className="w-10 h-10 rounded-xl flex items-center justify-center shrink-0" style={{background:hexA(PALETTE[d.kind==='pdf'?'coral':d.kind==='md'?'cyan':'sky'],0.15),color:PALETTE[d.kind==='pdf'?'coral':d.kind==='md'?'cyan':'sky']}}><Icon name="file" size={18}/></span>
             <div className="min-w-0 flex-1"><div className="font-semibold text-sm truncate">{d.name}</div>
               <div className="text-[11px] text-mut">{d.kind.toUpperCase()} · {(d.size_bytes/1024).toFixed(0)} KB · {fmtDate(d.created_at)}</div></div>
             <button className="text-mut hover:text-coral p-1" aria-label="Delete document" onClick={e=>{e.stopPropagation();delDoc(d);}}><Icon name="trash" size={14}/></button></div>
-          <div className="flex items-center gap-2 mb-3"><Chip color="violet">{d.page_count} pages</Chip><Chip color="cyan">{cs.length} chunks</Chip></div>
-          <div className="flex gap-1.5 flex-wrap">
-            <Btn size="sm" variant="s" icon="chat" className="flex-1" onClick={e=>{e.stopPropagation();nav('/app/assistant',{docId:d.id});}}>Ask AI</Btn>
-            <Btn size="sm" variant="s" icon="sparkles" onClick={e=>{e.stopPropagation();openViewer(d,'summary');}}>Summary</Btn>
+          <div className="flex items-center gap-1.5 flex-wrap mb-2.5">
+            <Chip color="violet" className="!text-[9px]">{d.page_count}p · {cs.length} chunks</Chip>
+            <Chip color={d.analysis_source==='ai'?'mint':'sky'} className="!text-[9px]">{d.analysis_source==='ai'?'AI analyzed':d.summary?'Extracted':'Text only'}</Chip>
+            <Chip color={hasLocal?'cyan':'amber'} className="!text-[9px]">{hasLocal?'On device':'Synced from cloud'}</Chip>
+          </div>
+          {d.summary&&<p className="text-xs text-mut lineclamp2 mb-2.5 leading-relaxed">{d.summary}</p>}
+          {Array.isArray(d.topics)&&d.topics.length>0&&<div className="flex gap-1 flex-wrap mb-3">
+            {d.topics.slice(0,3).map((tp,ti)=><button key={ti} type="button" onClick={e=>{e.stopPropagation();launchDocStudy(d,tp);}} className="text-[10px] px-2 py-0.5 rounded-full border border-line bg-surface2 hover:border-violet hover:text-violet transition-colors truncate max-w-[140px]">{tp}</button>)}
+          </div>}
+          <div className="flex gap-1.5 flex-wrap mt-auto">
+            <Btn size="sm" variant="s" icon="bookOpen" className="flex-1" onClick={e=>{e.stopPropagation();launchDocStudy(d);}}>Study</Btn>
+            <Btn size="sm" variant="s" icon="chat" onClick={e=>{e.stopPropagation();nav('/app/assistant',{docId:d.id});}}>Ask AI</Btn>
             <Btn size="sm" variant="p" icon="zap" onClick={e=>{e.stopPropagation();launchDocQuiz(d);}}>Quiz</Btn>
           </div>
         </div>;})}
     </div>}
-    <Drawer open={!!viewer} onClose={()=>setViewer(null)} title={viewer?viewer.name:''} width="max-w-xl">
-      {viewer&&<div>
-        <Seg options={[{value:'pages',label:'Pages',icon:'file'},{value:'chunks',label:'Chunks',icon:'layers'},{value:'summary',label:'AI Summary',icon:'sparkles'}]} value={tab} onChange={v=>{setTab(v);if(v==='summary'&&!docSummaries[viewer.id]&&ai.hasKey)runSummary(viewer);}}/>
+    <Drawer open={!!liveViewer} onClose={()=>setViewer(null)} title={liveViewer?liveViewer.name:''} width="max-w-xl">
+      {liveViewer&&<div>
+        <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <Chip color={localFileIds.has(liveViewer.id)?'cyan':'mint'} className="!text-[9px]">{localFileIds.has(liveViewer.id)?'Original file saved locally':'Synced notes ready on this device'}</Chip>
+            {liveViewer.analyzed_at&&<span className="text-[10px] text-mut">Analyzed {fmtRel(liveViewer.analyzed_at)}</span>}
+          </div>
+          <Btn size="sm" variant="s" icon="download" onClick={()=>downloadLocalOrNotes(liveViewer)}>{localFileIds.has(liveViewer.id)?'Download original':'Export notes (.md)'}</Btn>
+        </div>
+        <Seg options={[{value:'pages',label:'Pages',icon:'file'},{value:'chunks',label:'Chunks',icon:'layers'},{value:'summary',label:'Analysis & Topics',icon:'sparkles'}]} value={tab} onChange={v=>{setTab(v);if(v==='summary'&&liveViewer.analysis_source!=='ai'&&ai.hasKey)runSummary(liveViewer);}}/>
         {tab==='summary'
           ?<div className="mt-4 space-y-4">
-            {!ai.isCloud?<div className="card p-4 border" style={{borderColor:hexA(PALETTE.amber,0.4)}}><p className="text-xs text-mut mb-2">Demo mode does not run AI document summarization. <b>Sign in to use real AI for learning</b>.</p><Btn size="sm" variant="p" icon="login" onClick={async()=>{setViewer(null);await signOut();nav('/login');}}>Sign in</Btn></div>
-            :!ai.hasKey?<div className="card p-4 border" style={{borderColor:hexA(PALETTE.amber,0.4)}}><p className="text-xs text-mut mb-2">Connect your API key to generate an executive summary and key study questions.</p><Btn size="sm" variant="p" icon="key" onClick={openKeyModal}>Enter API key</Btn></div>
-            :sumBusy?<div className="card p-6 text-center"><Icon name="loader" size={22} className="spin text-violet mx-auto mb-2"/><p className="text-xs text-mut">Summarizing key ideas across {viewer.page_count} pages…</p></div>
-            :docSummaries[viewer.id]?<div className="space-y-4">
+            {sumBusy&&<div className="card p-6 text-center"><Icon name="loader" size={22} className="spin text-violet mx-auto mb-2"/><p className="text-xs text-mut">Analyzing all {liveViewer.page_count} pages with AI & syncing to cloud…</p></div>}
+            {!sumBusy&&liveViewer.summary&&<div className="space-y-4">
               <div className="rounded-xl border border-line bg-surface2 p-4">
-                <div className="flex items-center justify-between mb-2"><Chip color="mint">AI Summary</Chip><Btn size="sm" variant="ghost" icon="refresh" onClick={()=>runSummary(viewer)}>Refresh</Btn></div>
-                <p className="text-sm leading-relaxed">{docSummaries[viewer.id].summary}</p>
+                <div className="flex items-center justify-between gap-2 mb-2 flex-wrap">
+                  <Chip color={liveViewer.analysis_source==='ai'?'mint':'sky'}>{liveViewer.analysis_source==='ai'?'AI Analysis (Synced)':'Extracted Overview (Synced)'}</Chip>
+                  {ai.isCloud&&<Btn size="sm" variant="ghost" icon="refresh" onClick={()=>runSummary(liveViewer)}>{liveViewer.analysis_source==='ai'?'Re-analyze with AI':'Upgrade with AI'}</Btn>}
+                </div>
+                <p className="text-sm leading-relaxed whitespace-pre-wrap">{liveViewer.summary}</p>
               </div>
-              {docSummaries[viewer.id].concepts.length>0&&<div>
+              {Array.isArray(liveViewer.topics)&&liveViewer.topics.length>0&&<div>
+                <h4 className="text-xs font-bold uppercase tracking-wider text-mut mb-2">Study topics from this file (click to study)</h4>
+                <div className="flex flex-wrap gap-1.5">{liveViewer.topics.map((tp,i)=><button key={i} type="button" onClick={()=>launchDocStudy(liveViewer,tp)} className="px-3 py-1.5 rounded-xl border border-line bg-surface2 hover:border-violet hover:text-violet text-xs font-medium transition-colors flex items-center gap-1.5"><Icon name="cap" size={11} className="text-violet"/>{tp}</button>)}</div>
+              </div>}
+              {Array.isArray(liveViewer.concepts)&&liveViewer.concepts.length>0&&<div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-mut mb-2">Key concepts</h4>
-                <div className="space-y-2">{docSummaries[viewer.id].concepts.map((c,i)=><div key={i} className="rounded-xl border border-line bg-surface2 p-3">
-                  <div className="flex items-center justify-between gap-2 mb-1"><span className="font-semibold text-xs">{c.title}</span><Chip color="cyan" className="!text-[9px]">p.{c.page}</Chip></div>
+                <div className="space-y-2">{liveViewer.concepts.map((c,i)=><div key={i} className="rounded-xl border border-line bg-surface2 p-3">
+                  <div className="flex items-center justify-between gap-2 mb-1"><span className="font-semibold text-xs">{c.title}</span><Chip color="cyan" className="!text-[9px]">p.{c.page||1}</Chip></div>
                   <p className="text-xs text-mut leading-relaxed">{c.detail}</p>
                 </div>)}</div>
               </div>}
-              {docSummaries[viewer.id].studyQuestions.length>0&&<div>
+              {Array.isArray(liveViewer.study_questions)&&liveViewer.study_questions.length>0&&<div>
                 <h4 className="text-xs font-bold uppercase tracking-wider text-mut mb-2">Practice questions from this document</h4>
-                <div className="space-y-1.5">{docSummaries[viewer.id].studyQuestions.map((q,i)=><button key={i} onClick={()=>{setViewer(null);nav('/app/assistant',{docId:viewer.id,ask:q});}} className="w-full text-left text-xs px-3 py-2.5 rounded-xl border border-line bg-surface2 hover:border-violet transition-colors flex items-center gap-2"><Icon name="chat" size={12} className="text-violet shrink-0"/><span className="flex-1">{q}</span><Icon name="arrowR" size={12} className="text-mut"/></button>)}</div>
+                <div className="space-y-1.5">{liveViewer.study_questions.map((q,i)=><button key={i} onClick={()=>{setViewer(null);nav('/app/assistant',{docId:liveViewer.id,ask:q});}} className="w-full text-left text-xs px-3 py-2.5 rounded-xl border border-line bg-surface2 hover:border-violet transition-colors flex items-center gap-2"><Icon name="chat" size={12} className="text-violet shrink-0"/><span className="flex-1">{q}</span><Icon name="arrowR" size={12} className="text-mut"/></button>)}</div>
               </div>}
-            </div>
-            :<div className="card p-5 text-center"><Btn variant="p" icon="sparkles" onClick={()=>runSummary(viewer)}>Generate AI summary</Btn></div>}
+            </div>}
+            {!sumBusy&&!liveViewer.summary&&(
+              !ai.isCloud?<div className="card p-4 border" style={{borderColor:hexA(PALETTE.amber,0.4)}}><p className="text-xs text-mut mb-2">Demo mode does not run AI document summarization. <b>Sign in to use real AI for learning</b>.</p><Btn size="sm" variant="p" icon="login" onClick={async()=>{setViewer(null);await signOut();nav('/login');}}>Sign in</Btn></div>
+              :!ai.hasKey?<div className="card p-4 border" style={{borderColor:hexA(PALETTE.amber,0.4)}}><p className="text-xs text-mut mb-2">Connect your API key to generate an executive summary and key study questions.</p><Btn size="sm" variant="p" icon="key" onClick={openKeyModal}>Enter API key</Btn></div>
+              :<div className="card p-5 text-center"><Btn variant="p" icon="sparkles" onClick={()=>runSummary(liveViewer)}>Analyze & sync with AI</Btn></div>
+            )}
           </div>
           :<div className="mt-4 space-y-3">
-            {tab==='pages'?pagesOf(viewer.id).map(p=><div key={p.page} className="rounded-xl border border-line bg-surface2 p-4">
+            {tab==='pages'?pagesOf(liveViewer.id).map(p=><div key={p.page} className="rounded-xl border border-line bg-surface2 p-4">
               <Chip color="violet" className="mb-2">Page {p.page}</Chip>
               <p className="text-xs leading-relaxed text-mut whitespace-pre-wrap">{p.text}</p></div>)
-            :docChunks(viewer.id).map(c=><div key={c.id} className="rounded-xl border border-line bg-surface2 p-4">
+            :docChunks(liveViewer.id).map(c=><div key={c.id} className="rounded-xl border border-line bg-surface2 p-4">
               <div className="flex items-center justify-between mb-2"><Chip color="cyan">p.{c.page} · chunk {c.ord+1}</Chip><span className="text-[10px] font-mono text-mut">{c.content.length} chars</span></div>
               <p className="text-xs leading-relaxed text-mut">{c.content}</p></div>)}
           </div>}
-        <div className="flex gap-2 mt-4">
-          <Btn variant="p" icon="chat" className="flex-1" onClick={()=>{setViewer(null);nav('/app/assistant',{docId:viewer.id});}}>Ask about this document</Btn>
-          <Btn variant="g" icon="zap" onClick={()=>launchDocQuiz(viewer)}>Quiz me with AI</Btn>
+        <div className="flex gap-2 mt-4 flex-wrap">
+          <Btn variant="s" icon="bookOpen" onClick={()=>launchDocStudy(liveViewer)}>Study in Learn</Btn>
+          <Btn variant="p" icon="chat" className="flex-1" onClick={()=>{setViewer(null);nav('/app/assistant',{docId:liveViewer.id});}}>Ask AI</Btn>
+          <Btn variant="g" icon="zap" onClick={()=>launchDocQuiz(liveViewer)}>Quiz me</Btn>
         </div>
       </div>}
     </Drawer>
@@ -3813,7 +3979,7 @@ function LearnPage(){
     if(!ai.hasKey)return;
     setLessonBusy(true);setLessonErr('');
     try{
-      const docCh=ct.docId?chunks.filter(c=>c.document_id===ct.docId).sort((a,b)=>a.page-b.page||a.ord-b.ord).slice(0,6):[];
+      const docCh=ct.docId?sampleDocChunks(chunks.filter(c=>c.document_id===ct.docId),18,ct.name):[];
       const data=await AI.teachTopic(ct.name,lvIdx,ct.subjName,docCh);
       setAiLessons(prev=>({...prev,[key]:data,[`${ct.name.toLowerCase()}::all`]:data}));
     }catch(e){setLessonErr(e.message||'Failed to generate AI lesson.');toast('AI lesson error: '+e.message,'error');}
@@ -3835,6 +4001,12 @@ function LearnPage(){
   useEffect(()=>{
     if(!intent)return;
     if(intent.docQuiz){const d=docs.find(x=>x.id===intent.docQuiz.id)||intent.docQuiz;launchDocQuizFlow(d);clearIntent();return;}
+    if(intent.docStudy){
+      const d=docs.find(x=>x.id===intent.docStudy.id)||intent.docStudy;
+      const tName=(intent.docStudy.topic||'').trim()||(d.name?d.name.replace(/\.[^.]+$/,''):'Document Study');
+      openCustom({id:'doc-'+d.id+(intent.docStudy.topic?'-'+customSlug(intent.docStudy.topic):''),name:tName,custom:true,docId:d.id},{id:null,name:'Synced Document · '+(d.name||'')});
+      clearIntent();return;
+    }
     if(intent.customTopicName){openCustom({id:intent.customTopicId||customSlug(intent.customTopicName),name:intent.customTopicName,custom:true},{id:intent.subjectId||null,name:intent.subjectName||'AI Study Topic'});clearIntent();return;}
     if(intent.topicId){
       const t=LIB_BY_ID[intent.topicId];
@@ -3866,7 +4038,7 @@ function LearnPage(){
     try{
       let qs=[],src='local',excl=[];
       if(useAi){
-        const docCh=ctTarget?.docId?chunks.filter(c=>c.document_id===ctTarget.docId).sort((a,b)=>a.page-b.page||a.ord-b.ord).slice(0,6):[];
+        const docCh=ctTarget?.docId?sampleDocChunks(chunks.filter(c=>c.document_id===ctTarget.docId),18,activeName):[];
         qs=await AI.generateQuiz(activeName,level,docCh,excludeQs,qCount,qType,(done,total)=>setGenProg({done,total}));
         src='ai';
       }else{
@@ -3969,7 +4141,8 @@ function LearnPage(){
     setLessonQa(prev=>[...prev,{id,q,answer:'',busy:true}]);
     try{
       const history=lessonQa.slice(-4).flatMap(item=>[{role:'user',content:item.q},{role:'assistant',content:item.answer}]);
-      const res=await AI.chat({messages:[...history,{role:'user',content:q}],levelLabel:LEVELS[level],context:'Current lesson topic: '+topicName+'\n\n'+contextText});
+      const docCh=customTopic?.docId?sampleDocChunks(chunks.filter(c=>c.document_id===customTopic.docId),16,q):undefined;
+      const res=await AI.chat({messages:[...history,{role:'user',content:q}],levelLabel:LEVELS[level],docChunks:docCh,context:'Current lesson topic: '+topicName+'\n\n'+contextText});
       setLessonQa(prev=>prev.map(item=>item.id===id?{...item,answer:res.content,busy:false}:item));
     }catch(e){
       setLessonQa(prev=>prev.map(item=>item.id===id?{...item,answer:'Error: '+(e.message||'Could not reach AI.'),busy:false,err:true}:item));
@@ -4094,6 +4267,28 @@ function LearnPage(){
               </div>
             </div>}
           </>}
+        {docs.length>0&&<div className="card p-5">
+          <div className="flex items-center gap-3 mb-3"><span className="w-9 h-9 rounded-xl flex items-center justify-center" style={{background:hexA(PALETTE.mint,0.16),color:PALETTE.mint}}><Icon name="file" size={17}/></span>
+            <div className="flex-1 min-w-0"><h3 className="font-display font-semibold">From My Uploaded Documents (Synced)</h3>
+              <p className="text-[11px] text-mut">Study extracted topics & synced pages from any of your signed-in devices — no re-upload needed.</p></div>
+            <Chip color="mint">{docs.length}</Chip></div>
+          <div className="space-y-3">{docs.slice().sort((a,b)=>b.created_at.localeCompare(a.created_at)).map(d=><div key={d.id} className="rounded-xl border border-line bg-surface2 p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-2 min-w-0">
+                <Icon name="file" size={14} className="text-cyan shrink-0"/>
+                <span className="font-semibold text-sm truncate">{d.name}</span>
+                <Chip color={d.analysis_source==='ai'?'mint':'sky'} className="!text-[9px]">{d.page_count}p · {d.analysis_source==='ai'?'AI Analyzed':'Extracted'}</Chip>
+              </div>
+              <div className="flex gap-1.5">
+                <Btn size="sm" variant="s" icon="bookOpen" onClick={()=>openCustom({id:'doc-'+d.id,name:d.name.replace(/\.[^.]+$/,''),custom:true,docId:d.id},{id:null,name:'Synced Document · '+d.name})}>Study Document</Btn>
+                <Btn size="sm" variant="p" icon="zap" onClick={()=>launchDocQuizFlow(d)}>AI Quiz</Btn>
+              </div>
+            </div>
+            {Array.isArray(d.topics)&&d.topics.length>0&&<div className="flex flex-wrap gap-1.5">
+              {d.topics.map((tp,ti)=><button key={ti} type="button" onClick={()=>openCustom({id:'doc-'+d.id+'-'+customSlug(tp),name:tp,custom:true,docId:d.id},{id:null,name:'Synced Document · '+d.name})} className="text-xs px-2.5 py-1 rounded-lg border border-line bg-surface hover:border-violet hover:text-violet transition-colors flex items-center gap-1"><Icon name="cap" size={11} className="text-violet"/>{tp}</button>)}
+            </div>}
+          </div>)}</div>
+        </div>}
       </div>
       :<div className="space-y-5">
         {catalog.map(c=><div key={c.key} className="card p-5">
@@ -4121,11 +4316,13 @@ function LearnPage(){
   if(stage==='lesson'){
     if(customTopic){
       const aiData=aiLessons[`${customTopic.name.toLowerCase()}::all`]||aiLessons[`${customTopic.name.toLowerCase()}::${level}`];
+      const linkedDoc=customTopic.docId?docs.find(d=>d.id===customTopic.docId):null;
+      const linkedDocChunks=linkedDoc?sampleDocChunks(chunks.filter(c=>c.document_id===linkedDoc.id),8,customTopic.name):[];
       return <div>
         <button className="flex items-center gap-1 text-xs font-semibold text-mut hover:text-violet mb-4" onClick={()=>{logLesson();setStage('pick');}}><Icon name="chevL" size={13}/>All topics</button>
         <div className="flex flex-wrap items-start justify-between gap-3 mb-5">
           <div><h1 className="font-display font-bold text-2xl">{customTopic.name}</h1>
-            <p className="text-sm text-mut mt-0.5 flex items-center gap-2 flex-wrap">{customTopic.subjName} · {ai.hasKey?<Chip color="mint" dot className="!text-[9px]">AI Tutor</Chip>:<Chip color="cyan" className="!text-[9px]">Custom topic</Chip>}</p></div>
+            <p className="text-sm text-mut mt-0.5 flex items-center gap-2 flex-wrap">{customTopic.subjName} · {ai.hasKey?<Chip color="mint" dot className="!text-[9px]">AI Tutor</Chip>:<Chip color="cyan" className="!text-[9px]">{linkedDoc?'Synced document':'Custom topic'}</Chip>}</p></div>
           <div className="flex items-center gap-2 flex-wrap">
             <Seg options={LEVELS.map((l,i)=>({value:i,label:l}))} value={level} onChange={setLevel}/>
             {ai.hasKey&&<Btn size="sm" variant="s" icon="refresh" loading={lessonBusy} onClick={()=>loadCustomLesson(customTopic,level)}>Regenerate</Btn>}
@@ -4136,11 +4333,44 @@ function LearnPage(){
           <p className="text-sm leading-relaxed mb-4">This is a custom topic, and Demo mode does not run real AI. Here's a retrieval-practice scaffold, or <button type="button" className="text-violet font-semibold hover:underline" onClick={async()=>{await signOut();nav('/login');}}>sign in to use real AI for learning</button>:</p>
           <ol className="space-y-3 text-sm">{['Write a one-sentence definition from memory, then check it against your notes.','List 3 key facts or rules. Cover them and recall each aloud.','Work one concrete example end-to-end without looking.','Explain where this is used in a real problem or project.','Write the mistake a beginner would make — and the fix.'].map((s,i)=><li key={i} className="flex gap-3"><span className="w-6 h-6 rounded-full bg-violet/15 text-violet font-bold text-xs flex items-center justify-center shrink-0">{i+1}</span><span className="text-mut">{s}</span></li>)}</ol>
         </div>
-        :!ai.hasKey?<div className="card p-6 max-w-3xl">
+        :!ai.hasKey?(linkedDoc?<div className="grid lg:grid-cols-3 gap-4 max-w-6xl">
+          <div className="lg:col-span-2 space-y-4">
+            <div className="card p-5" style={{borderColor:hexA(PALETTE.amber,0.38)}}>
+              <div className="flex items-center justify-between gap-2 flex-wrap mb-2">
+                <Chip color={linkedDoc.analysis_source==='ai'?'mint':'sky'}>{linkedDoc.analysis_source==='ai'?'Synced AI Document Analysis':'Synced Document Overview'}</Chip>
+                <Btn size="sm" variant="p" icon="key" onClick={openKeyModal}>Enter API key for live AI tutor</Btn>
+              </div>
+              <p className="text-sm leading-relaxed whitespace-pre-wrap">{linkedDoc.summary||'Extracted passages synced from your upload.'}</p>
+            </div>
+            {Array.isArray(linkedDoc.concepts)&&linkedDoc.concepts.length>0&&<div className="card p-5">
+              <h3 className="font-display font-semibold mb-3 flex items-center gap-2"><Icon name="zap" size={16} className="text-amber"/>Synced Key Concepts</h3>
+              <div className="space-y-2">{linkedDoc.concepts.map((c,i)=><div key={i} className="rounded-xl border border-line bg-surface2 p-3">
+                <div className="flex items-center justify-between gap-2 mb-1"><span className="font-semibold text-xs">{c.title}</span><Chip color="cyan" className="!text-[9px]">p.{c.page||1}</Chip></div>
+                <p className="text-xs text-mut leading-relaxed">{c.detail}</p>
+              </div>)}</div>
+            </div>}
+            {linkedDocChunks.length>0&&<div className="card p-5">
+              <h3 className="font-display font-semibold mb-3 flex items-center gap-2"><Icon name="file" size={16} className="text-cyan"/>Relevant Synced Excerpts</h3>
+              <div className="space-y-2">{linkedDocChunks.map(c=><div key={c.id} className="rounded-xl border border-line bg-surface2 p-3">
+                <Chip color="violet" className="!text-[9px] mb-1">Page {c.page}</Chip>
+                <p className="text-xs text-mut leading-relaxed">{c.content}</p>
+              </div>)}</div>
+            </div>}
+            {renderAskAiCard(customTopic.name,linkedDoc.summary||linkedDocChunks.map(c=>c.content).join('\n'))}
+          </div>
+          <div className="space-y-4">
+            {Array.isArray(linkedDoc.study_questions)&&linkedDoc.study_questions.length>0&&<div className="card p-5">
+              <h4 className="font-display font-semibold text-sm mb-2.5 flex items-center gap-2"><Icon name="bulb" size={15} className="text-amber"/>Practice Questions</h4>
+              <ul className="space-y-2 text-xs text-mut">{linkedDoc.study_questions.map((q,i)=><li key={i} className="rounded-lg border border-line bg-surface2 p-2.5">{q}</li>)}</ul>
+            </div>}
+            {renderQuizCard(true,null,'Test yourself with AI','Quick 5-question AI quiz or build a custom quiz up to 50 questions.',true)}
+          </div>
+        </div>
+        :<div className="card p-6 max-w-3xl">
           <Chip color="coral" className="mb-3"><Icon name="warn" size={10}/>API Missing</Chip>
           <p className="text-sm text-mut mb-4">Connect your API key to generate a full 3-level explanation, worked example, common mistakes, and an AI-graded quiz for <b>{customTopic.name}</b>.</p>
           <Btn variant="p" icon="key" onClick={openKeyModal}>Enter API key</Btn>
-        </div>
+        </div>)
         :lessonBusy&&!aiData?<div className="card p-10 text-center max-w-3xl"><Icon name="loader" size={26} className="spin text-violet mx-auto mb-3"/><p className="text-sm font-semibold">Generating AI lesson for {customTopic.name}…</p><p className="text-xs text-mut mt-1">Building 3-level explanations, worked example, and pitfalls.</p></div>
         :lessonErr&&!aiData?<div className="card p-6 max-w-3xl" style={{borderColor:hexA(PALETTE.coral,0.4)}}><p className="text-sm mb-3" style={{color:'var(--coral-t)'}}>{lessonErr}</p><Btn variant="p" icon="refresh" onClick={()=>loadCustomLesson(customTopic,level)}>Retry with AI</Btn></div>
         :aiData?<div className="grid lg:grid-cols-3 gap-4 max-w-6xl">
@@ -4535,7 +4765,7 @@ function MindMapsPage(){
     if(!ai.hasKey){openKeyModal();return;}
     setAiBusy(true);
     try{
-      const docCh=doc?chunks.filter(c=>c.document_id===doc.id).sort((a,b)=>a.page-b.page||a.ord-b.ord).slice(0,6):[];
+      const docCh=doc?sampleDocChunks(chunks.filter(c=>c.document_id===doc.id),16,label):[];
       const raw=await AI.generateMindMap(label,depth,docCh);
       const ns=layoutRadial(raw,spacing);
       setNodes(ns);setMapId(null);setMapName(label);setSelectedId(null);setDirty(true);
@@ -4719,7 +4949,7 @@ function MindMapsPage(){
 function VoicePage(){
   const{nav,toast,settings,updateSettings,openKeyModal}=useApp();
   const ai=useAiProvider();
-  const subjects=useRows('subjects');
+  const subjects=useRows('subjects'),docs=useRows('documents'),chunks=useRows('document_chunks');
   const[tts,setTts]=useState(TTS.get());
   useEffect(()=>TTS.sub(setTts),[]);
   const[source,setSource]=useState(()=>ai.isCloud?'custom':'calc-chain');const[custom,setCustom]=useState('');const[aiScriptTopic,setAiScriptTopic]=useState('');const[genBusy,setGenBusy]=useState(false);
@@ -4735,9 +4965,20 @@ function VoicePage(){
   }),[subjects]);
   const text=useMemo(()=>{
     if(source==='custom')return custom;
+    if(source.startsWith('doc:')){
+      const did=source.slice(4);
+      const d=docs.find(x=>x.id===did);
+      if(!d)return custom;
+      const docCh=chunks.filter(c=>c.document_id===did).sort((a,b)=>(a.page-b.page)||(a.ord-b.ord));
+      const parts=[];
+      if(d.summary)parts.push('Summary of '+d.name+': '+d.summary);
+      if(Array.isArray(d.concepts)&&d.concepts.length)parts.push('Key concepts: '+d.concepts.map(c=>c.title+'. '+c.detail).join(' '));
+      if(docCh.length)parts.push('Document passages: '+docCh.slice(0,12).map(c=>c.content).join(' '));
+      return parts.join('\n\n')||d.name;
+    }
     if(LIB_BY_ID[source])return LIB_BY_ID[source].levels[1]+'\n\nKey points: '+LIB_BY_ID[source].points.map(p=>p.h+'. '+p.d).join(' ');
     return custom;
-  },[source,custom]);
+  },[source,custom,docs,chunks]);
   const loadAndPlay=(overrideText)=>{
     const content=overrideText!==undefined?overrideText:text;
     if(!content.trim())return;
@@ -4795,6 +5036,7 @@ function VoicePage(){
             <select className="inp !w-auto flex-1 min-w-[180px]" value={source} onChange={e=>{const val=e.target.value;setSource(val);TTS.stop();const ct=customTopics.find(x=>x.id===val);if(ct&&!ct.isLib)generateAudioLesson(ct.name);}} aria-label="Lesson source">
               {!ai.isCloud&&LIB.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}
               {customTopics.length>0&&<optgroup label="Your subject topics">{customTopics.map(t=><option key={t.id} value={t.id}>{t.name} ({t.subjName})</option>)}</optgroup>}
+              {docs.length>0&&<optgroup label="Your uploaded documents (Synced)">{docs.map(d=><option key={d.id} value={'doc:'+d.id}>{d.name} ({d.page_count}p)</option>)}</optgroup>}
               <option value="custom">Custom text / AI script…</option></select>
           </div>
           {ai.isCloud&&<div className="flex gap-2 mb-3">
